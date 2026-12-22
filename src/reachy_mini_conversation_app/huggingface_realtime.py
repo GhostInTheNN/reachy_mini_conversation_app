@@ -1672,9 +1672,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if connection_selection.mode == HF_LOCAL_CONNECTION_MODE:
             if not direct_realtime_url:
                 raise RuntimeError("HF_REALTIME_WS_URL must be set when HF_REALTIME_CONNECTION_MODE=local")
+            # A dedicated key keeps the Hugging Face token off a self-hosted server; HF_TOKEN stays the fallback.
+            local_bearer_token = (config.REALTIME_API_KEY or "").strip() or configured_bearer_token
             client, connect_query = _build_openai_compatible_client_from_realtime_url(
                 direct_realtime_url,
-                configured_bearer_token,
+                local_bearer_token,
             )
             self._realtime_connect_query = connect_query
             logger.info("Using direct Hugging Face realtime endpoint %s", direct_realtime_url)

@@ -641,6 +641,66 @@ async def test_build_realtime_client_local_uses_explicit_hf_token_only(
 
 
 @pytest.mark.parametrize(
+    ("realtime_api_key", "hf_token", "expected_api_key"),
+    [
+        ("realtime-key", "hf-secret", "realtime-key"),
+        (" realtime-key ", None, "realtime-key"),
+        (None, "hf-secret", "hf-secret"),
+        ("  ", "hf-secret", "hf-secret"),
+        (None, None, "DUMMY"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_build_realtime_client_local_prefers_realtime_api_key(
+    monkeypatch: Any,
+    realtime_api_key: str | None,
+    hf_token: str | None,
+    expected_api_key: str,
+) -> None:
+    """Local websocket mode sends REALTIME_API_KEY as the bearer, falling back to HF_TOKEN when it is unset."""
+    client_kwargs: dict[str, Any] = {}
+    monkeypatch.setattr(hf_mod, "AsyncOpenAI", _fake_openai_client(client_kwargs))
+    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
+    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://127.0.0.1:8765/v1/realtime")
+    monkeypatch.setattr(config, "REALTIME_API_KEY", realtime_api_key)
+    monkeypatch.setattr(config, "HF_TOKEN", hf_token)
+    monkeypatch.setattr(hf_mod, "get_token", lambda: "hf-cached")
+
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+
+    await handler._build_realtime_client()
+
+    assert client_kwargs["api_key"] == expected_api_key
+
+
+@pytest.mark.asyncio
+async def test_build_realtime_client_deployed_ignores_realtime_api_key(monkeypatch: Any) -> None:
+    """REALTIME_API_KEY is for self-hosted endpoints only: the deployed proxy keeps using the Hugging Face token."""
+    client_kwargs: dict[str, Any] = {}
+    posts: list[tuple[str, dict[str, str] | None, dict[str, str] | None]] = []
+    monkeypatch.setattr(hf_mod, "AsyncOpenAI", _fake_openai_client(client_kwargs))
+    monkeypatch.setattr(
+        hf_mod.httpx, "AsyncClient", _fake_allocator("wss://hf.example.test/v1/realtime?session_token=s", posts)
+    )
+    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
+    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", "https://lb.example.test/session")
+    monkeypatch.setattr(config, "REALTIME_API_KEY", "realtime-key")
+    monkeypatch.setattr(config, "HF_TOKEN", "hf-secret")
+
+    reachy_mini = MagicMock()
+    reachy_mini.client.get_status.return_value.hardware_id = None
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=reachy_mini, movement_manager=MagicMock()))
+
+    await handler._build_realtime_client()
+
+    assert posts[0][1] == {
+        "User-Agent": "reachy-mini-conversation-app",
+        "X-Reachy-Mini-Authorization": "Bearer hf-secret",
+    }
+    assert client_kwargs["api_key"] == "hf-secret"
+
+
+@pytest.mark.parametrize(
     (
         "hf_token",
         "cached_token",

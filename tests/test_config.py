@@ -70,6 +70,18 @@ def test_speech_and_gesture_flags_default_on_and_follow_environment(
     assert getattr(config.config, name) is expected
 
 
+@pytest.mark.parametrize("raw_value", [None, "realtime-key"])
+def test_realtime_api_key_follows_environment(monkeypatch: pytest.MonkeyPatch, raw_value: str | None) -> None:
+    """REALTIME_API_KEY is read again when the instance .env is reloaded."""
+    if raw_value is None:
+        monkeypatch.delenv(config.REALTIME_API_KEY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(config.REALTIME_API_KEY_ENV, raw_value)
+    monkeypatch.setattr(config.config, "REALTIME_API_KEY", "stale")
+    config.refresh_runtime_config_from_env()
+    assert config.config.REALTIME_API_KEY == raw_value
+
+
 @pytest.mark.parametrize(
     "raw_value, expected",
     [
