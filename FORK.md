@@ -38,14 +38,25 @@ python scripts/build_local_app.py --allow-dirty  # include uncommitted changes
 
 Every build is traceable: the script refuses a working tree with uncommitted
 changes unless `--allow-dirty` is passed, and stamps the built `pyproject.toml`
-(only the copy) with a PEP 440 local version, `<upstream version>+local.<short sha>`,
-plus `.dirty` for a dirty build.
+(only the copy) with a PEP 440 local version, `<upstream version>+local.g<short sha>`,
+plus `.dirty` for a dirty build. The `g` (as setuptools-scm uses) keeps a
+digits-only sha from being read as a number.
 
 The build directory is rebuilt on every run, so the script guards it: it only
 deletes a directory holding the `.local-app-build` marker it wrote itself, and
-otherwise requires the directory to be missing or empty. The repository, its
-parents and the home directory are always refused. A build directory left by
-an older version of the script has no marker: delete it by hand once.
+otherwise requires the directory to be missing or empty. These are always
+refused, compared as files rather than spelled-out paths (so `SRC/` is `src/`
+on a case-insensitive filesystem):
+
+- the repository and its parents;
+- the home directory and its parents;
+- anything under `src/`;
+- a directory inside the repository that git does not ignore (it would be
+  copied into its own build and make every later run dirty), or that holds
+  files git tracks. Directories under `build/` are ignored, so they are fine.
+
+A build directory left by an older version of the script has no marker:
+delete it by hand once.
 
 In the copy it:
 
@@ -61,11 +72,15 @@ In the copy it:
 - sets the README front-matter title.
 
 Install the wheel into the Python environment the Reachy Mini daemon launches
-apps from, for example:
+apps from. Use the exact path the build prints after `Wheel:`, for example:
 
 ```bash
-uv pip install --python <apps-venv>/bin/python dist/reachy_mini_local-*.whl
+uv pip install --python <apps-venv>/bin/python dist/reachy_mini_local-1.3.1+local.g<sha>-py3-none-any.whl
 ```
+
+Each wheel build removes older `reachy_mini_local-*.whl` files from the dist
+directory (and nothing else), so it never holds two builds that an installer
+would see as conflicting.
 
 The daemon lists every installed package that declares a `reachy_mini_apps`
 entry point.
