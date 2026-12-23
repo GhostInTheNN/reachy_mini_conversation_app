@@ -8,6 +8,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
 from collections import deque
+from urllib.parse import urlsplit, urlunsplit
 from collections.abc import Callable
 
 import httpx
@@ -161,6 +162,15 @@ def _parse_turn_latency(metadata: dict[str, str] | None) -> dict[str, int | str 
         value = turn_latency.get(field)
         latency[field] = value if isinstance(value, str) else None
     return latency
+
+
+def _redact_url_for_log(url: str) -> str:
+    """Return ``url`` without userinfo, query string or fragment, which can carry credentials."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unparseable URL>"
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
 
 
 def _build_openai_compatible_client_from_realtime_url(
@@ -1677,18 +1687,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             local_bearer_token = realtime_api_key or configured_bearer_token
             # Name the source, never the value, so a silent fallback to HF_TOKEN shows up in the logs.
             if realtime_api_key:
-                bearer_source = "REALTIME_API_KEY"
+                logger.info("Local realtime endpoint bearer: REALTIME_API_KEY")
             elif configured_bearer_token:
-                bearer_source = "HF_TOKEN (REALTIME_API_KEY is unset)"
+                logger.warning(
+                    "Local realtime endpoint bearer: HF_TOKEN (REALTIME_API_KEY is unset); "
+                    "set REALTIME_API_KEY to keep the Hugging Face token off this server"
+                )
             else:
-                bearer_source = "none"
-            logger.info("Local realtime endpoint bearer: %s", bearer_source)
+                logger.info("Local realtime endpoint bearer: none")
             client, connect_query = _build_openai_compatible_client_from_realtime_url(
                 direct_realtime_url,
                 local_bearer_token,
             )
             self._realtime_connect_query = connect_query
-            logger.info("Using direct Hugging Face realtime endpoint %s", direct_realtime_url)
+            logger.info("Using direct Hugging Face realtime endpoint %s", _redact_url_for_log(direct_realtime_url))
             return client
 
         session_url = connection_selection.session_url

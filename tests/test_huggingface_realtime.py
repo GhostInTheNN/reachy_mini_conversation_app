@@ -674,11 +674,11 @@ async def test_build_realtime_client_local_prefers_realtime_api_key(
 
 
 @pytest.mark.parametrize(
-    ("realtime_api_key", "hf_token", "expected_source"),
+    ("realtime_api_key", "hf_token", "expected_source", "expected_level"),
     [
-        ("realtime-secret-value", "hf-secret-value", "REALTIME_API_KEY"),
-        ("  ", "hf-secret-value", "HF_TOKEN"),
-        (None, None, "none"),
+        ("realtime-secret-value", "hf-secret-value", "REALTIME_API_KEY", logging.INFO),
+        ("  ", "hf-secret-value", "HF_TOKEN", logging.WARNING),
+        (None, None, "none", logging.INFO),
     ],
 )
 @pytest.mark.asyncio
@@ -688,8 +688,12 @@ async def test_build_realtime_client_local_logs_bearer_source_not_value(
     realtime_api_key: str | None,
     hf_token: str | None,
     expected_source: str,
+    expected_level: int,
 ) -> None:
-    """Local mode logs which setting supplied the bearer, once, and never the key or token itself."""
+    """Local mode logs which setting supplied the bearer, once, and never the key or token itself.
+
+    Falling back to HF_TOKEN is a warning: it sends the Hugging Face token to the self-hosted server.
+    """
     client_kwargs: dict[str, Any] = {}
     monkeypatch.setattr(hf_mod, "AsyncOpenAI", _fake_openai_client(client_kwargs))
     monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
@@ -703,11 +707,43 @@ async def test_build_realtime_client_local_logs_bearer_source_not_value(
     with caplog.at_level(logging.DEBUG, logger=hf_mod.logger.name):
         await handler._build_realtime_client()
 
-    bearer_lines = [r.getMessage() for r in caplog.records if "bearer" in r.getMessage().lower()]
-    assert len(bearer_lines) == 1
-    assert bearer_lines[0].startswith(f"Local realtime endpoint bearer: {expected_source}")
+    bearer_records = [r for r in caplog.records if "bearer" in r.getMessage().lower()]
+    assert len(bearer_records) == 1
+    assert bearer_records[0].getMessage().startswith(f"Local realtime endpoint bearer: {expected_source}")
+    assert bearer_records[0].levelno == expected_level
     for secret in ("realtime-secret-value", "hf-secret-value", "hf-cached-value"):
         assert secret not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("ws_url", "logged_url"),
+    [
+        ("ws://127.0.0.1:8765/v1/realtime", "ws://127.0.0.1:8765/v1/realtime"),
+        (
+            "wss://user:url-secret@realtime.example.test/v1/realtime?session_token=url-secret&model=m#url-secret",
+            "wss://realtime.example.test/v1/realtime",
+        ),
+        ("ws://[::1]:8765/v1/realtime?api_key=url-secret", "ws://[::1]:8765/v1/realtime"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_build_realtime_client_local_logs_endpoint_without_credentials(
+    monkeypatch: Any, caplog: pytest.LogCaptureFixture, ws_url: str, logged_url: str
+) -> None:
+    """The endpoint is logged without userinfo, query string or fragment, which can carry credentials."""
+    monkeypatch.setattr(hf_mod, "AsyncOpenAI", _fake_openai_client({}))
+    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
+    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", ws_url)
+    monkeypatch.setattr(config, "REALTIME_API_KEY", "realtime-key")
+    monkeypatch.setattr(config, "HF_TOKEN", None)
+
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+
+    with caplog.at_level(logging.DEBUG, logger=hf_mod.logger.name):
+        await handler._build_realtime_client()
+
+    assert f"Using direct Hugging Face realtime endpoint {logged_url}" in caplog.messages
+    assert "url-secret" not in caplog.text
 
 
 @pytest.mark.asyncio
