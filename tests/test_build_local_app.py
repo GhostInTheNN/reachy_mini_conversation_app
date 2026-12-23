@@ -1,6 +1,8 @@
 """Tests for scripts/build_local_app.py, the fork's build script (imported by path: scripts/ is not a package)."""
 
+import os
 import sys
+import subprocess
 import importlib.util
 from types import ModuleType
 from pathlib import Path
@@ -25,11 +27,13 @@ build = _load_script()
 
 @pytest.fixture
 def layout(tmp_path: Path) -> tuple[Path, Path]:
-    """Make a fake repository and a fake home directory side by side; neither is the real one."""
+    """Make a fake git repository (ignoring build/) and a fake home directory side by side; neither is real."""
     repo = tmp_path / "work" / "repo"
     home = tmp_path / "users" / "me"
     (repo / "src").mkdir(parents=True)
     home.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".gitignore").write_text("build/\n")
     return repo, home
 
 
@@ -68,6 +72,38 @@ def test_check_build_dir_refuses_src(layout: tuple[Path, Path]) -> None:
 
     with pytest.raises(build.BuildError, match="src/"):
         build.check_build_dir(repo / "src" / "out", repo_root=repo, home=home)
+
+
+def test_check_build_dir_compares_paths_as_the_filesystem_does(
+    layout: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a case-insensitive filesystem SRC/ is src/: the guard must not compare spelled-out text."""
+    repo, home = layout
+    monkeypatch.setattr(build.os.path, "normcase", lambda path: os.fspath(path).lower())
+
+    with pytest.raises(build.BuildError, match="src/"):
+        build.check_build_dir(repo / "SRC" / "out", repo_root=repo, home=home)
+
+
+def test_check_build_dir_refuses_an_in_repo_directory_git_does_not_ignore(layout: tuple[Path, Path]) -> None:
+    """``--build-dir out`` would copy its own files into the build and make every later run dirty."""
+    repo, home = layout
+
+    with pytest.raises(build.BuildError, match="not ignored by git"):
+        build.check_build_dir(repo / "out", repo_root=repo, home=home)
+
+
+def test_check_build_dir_refuses_an_in_repo_directory_holding_tracked_files(layout: tuple[Path, Path]) -> None:
+    """Even an ignored directory is refused when git tracks files in it (force-added)."""
+    repo, home = layout
+    kept = repo / "build" / "kept"
+    kept.mkdir(parents=True)
+    (kept / build.BUILD_MARKER).write_text("")
+    (kept / "file.txt").write_text("")
+    subprocess.run(["git", "add", "-f", "build/kept/file.txt"], cwd=repo, check=True)
+
+    with pytest.raises(build.BuildError, match="tracked"):
+        build.check_build_dir(kept, repo_root=repo, home=home)
 
 
 def test_check_build_dir_refuses_an_unmarked_non_empty_directory(layout: tuple[Path, Path]) -> None:
@@ -123,35 +159,58 @@ def test_prepare_build_dir_wipes_a_marked_directory_and_marks_the_new_one(tmp_pa
     assert sorted(path.name for path in target.iterdir()) == [build.BUILD_MARKER]
 
 
-def test_main_refuses_the_repository_before_touching_anything(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``--build-dir .`` from the repository fails with a message and deletes nothing."""
+def test_main_refuses_the_repository_before_touching_anything(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--build-dir .`` from the repository fails on the guard and deletes nothing, even in a dirty tree."""
     monkeypatch.chdir(build.REPO_ROOT)
 
     def must_not_run(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("nothing may be deleted or copied")
 
+    # Get past the dirty-tree check, so only the build-directory guard can stop the run.
+    monkeypatch.setattr(build, "source_version_suffix", lambda _repo, _allow_dirty: "local.gabc1234")
     monkeypatch.setattr(build.shutil, "rmtree", must_not_run)
     monkeypatch.setattr(build, "copy_tree", must_not_run)
 
     assert build.main(["--build-dir", ".", "--no-wheel"]) == 1
+    assert "is the repository or one of its parents" in capsys.readouterr().err
     assert (build.REPO_ROOT / "pyproject.toml").is_file()
 
 
-def _fake_git(monkeypatch: pytest.MonkeyPatch, status: str) -> None:
-    outputs = {"rev-parse": "abc1234\n", "status": status}
-    monkeypatch.setattr(build, "_git", lambda _repo, *args: outputs[args[0]])
+def _fake_git(monkeypatch: pytest.MonkeyPatch, status: str, toplevel: Path) -> None:
+    def git(_repo: Path, *args: str) -> str:
+        if args == ("rev-parse", "--show-toplevel"):
+            return f"{toplevel}\n"
+        if args == ("rev-parse", "--short", "HEAD"):
+            return "0123456\n"
+        assert args == ("status", "--porcelain", "--untracked-files=normal")
+        return status
+
+    monkeypatch.setattr(build, "_git", git)
 
 
 def test_source_version_suffix_names_the_commit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A clean tree gives ``local.<short sha>``."""
-    _fake_git(monkeypatch, "")
+    """A clean tree gives ``local.g<short sha>``; the g keeps a digits-only sha from being read as a number."""
+    _fake_git(monkeypatch, "", toplevel=tmp_path)
 
-    assert build.source_version_suffix(tmp_path, allow_dirty=False) == "local.abc1234"
+    assert build.source_version_suffix(tmp_path, allow_dirty=False) == "local.g0123456"
+
+
+def test_source_version_suffix_refuses_a_repo_that_is_not_the_checkout_top(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A script copied into another checkout must not stamp that checkout's commit."""
+    (tmp_path / "inner").mkdir()
+    _fake_git(monkeypatch, "", toplevel=tmp_path)
+
+    with pytest.raises(build.BuildError, match="not the top"):
+        build.source_version_suffix(tmp_path / "inner", allow_dirty=False)
 
 
 def test_source_version_suffix_refuses_a_dirty_tree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Uncommitted changes stop the build unless --allow-dirty is passed."""
-    _fake_git(monkeypatch, " M scripts/build_local_app.py\n")
+    _fake_git(monkeypatch, " M scripts/build_local_app.py\n", toplevel=tmp_path)
 
     with pytest.raises(build.BuildError, match="--allow-dirty"):
         build.source_version_suffix(tmp_path, allow_dirty=False)
@@ -159,9 +218,9 @@ def test_source_version_suffix_refuses_a_dirty_tree(monkeypatch: pytest.MonkeyPa
 
 def test_source_version_suffix_labels_an_allowed_dirty_tree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """An allowed dirty build says so in its version."""
-    _fake_git(monkeypatch, "?? new_file.py\n")
+    _fake_git(monkeypatch, "?? new_file.py\n", toplevel=tmp_path)
 
-    assert build.source_version_suffix(tmp_path, allow_dirty=True) == "local.abc1234.dirty"
+    assert build.source_version_suffix(tmp_path, allow_dirty=True) == "local.g0123456.dirty"
 
 
 def test_git_failure_is_a_build_error(tmp_path: Path) -> None:
@@ -201,8 +260,8 @@ def test_stamp_version_appends_the_local_label(tmp_path: Path) -> None:
     """Only the project version changes; comments and other version-like keys stay."""
     (tmp_path / "pyproject.toml").write_text(PYPROJECT)
 
-    assert build.stamp_version(tmp_path, "local.abc1234") == "1.3.1+local.abc1234"
-    assert (tmp_path / "pyproject.toml").read_text() == PYPROJECT.replace('"1.3.1"', '"1.3.1+local.abc1234"')
+    assert build.stamp_version(tmp_path, "local.gabc1234") == "1.3.1+local.gabc1234"
+    assert (tmp_path / "pyproject.toml").read_text() == PYPROJECT.replace('"1.3.1"', '"1.3.1+local.gabc1234"')
 
 
 def test_stamp_version_refuses_a_version_with_a_local_label(tmp_path: Path) -> None:
@@ -210,7 +269,19 @@ def test_stamp_version_refuses_a_version_with_a_local_label(tmp_path: Path) -> N
     (tmp_path / "pyproject.toml").write_text(PYPROJECT.replace('"1.3.1"', '"1.3.1+x"'))
 
     with pytest.raises(build.BuildError, match="local label"):
-        build.stamp_version(tmp_path, "local.abc1234")
+        build.stamp_version(tmp_path, "local.gabc1234")
+
+
+@pytest.mark.parametrize(
+    "project",
+    ['[project]\nname = "app"\n', '[project]\nname = "app"\ndynamic = ["version"]\n', '[tool.x]\nversion = "1"\n'],
+)
+def test_stamp_version_refuses_a_missing_or_dynamic_version(tmp_path: Path, project: str) -> None:
+    """Without a static [project] version there is nothing to stamp: a BuildError, not a KeyError."""
+    (tmp_path / "pyproject.toml").write_text(project)
+
+    with pytest.raises(build.BuildError, match="static"):
+        build.stamp_version(tmp_path, "local.gabc1234")
 
 
 def test_replace_once_fails_when_the_text_moved(tmp_path: Path) -> None:
@@ -233,22 +304,39 @@ def _fake_build(monkeypatch: pytest.MonkeyPatch, wheel_name: str, contents: byte
 
 
 def test_build_wheel_reports_the_wheel_it_built(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Another wheel that sorts later in dist/ is not reported, and a same-named old wheel is replaced."""
+    """The wheel reported is this run's; older wheels of this app go, so a dist/ glob matches only it."""
     dist = tmp_path / "dist"
     dist.mkdir()
-    name = f"{build.APP_NAME}-1.3.1+local.abc1234-py3-none-any.whl"
+    name = f"{build.APP_NAME}-1.3.1+local.gabc1234-py3-none-any.whl"
     (dist / name).write_bytes(b"old")
-    (dist / f"{build.APP_NAME}-9.9.9-py3-none-any.whl").write_bytes(b"other")
+    (dist / f"{build.APP_NAME}-9.9.9-py3-none-any.whl").write_bytes(b"other build")
+    unrelated = [f"{build.DATA_PACKAGE}-1.0-py3-none-any.whl", "another_app-1.0-py3-none-any.whl", "notes.txt"]
+    for other in unrelated:
+        (dist / other).write_bytes(b"keep")
     _fake_build(monkeypatch, name, b"new")
 
     wheel = build.build_wheel(tmp_path / "tree", dist)
 
     assert wheel == dist / name
     assert wheel.read_bytes() == b"new"
-    assert sorted(path.name for path in dist.iterdir()) == sorted([name, f"{build.APP_NAME}-9.9.9-py3-none-any.whl"])
+    assert sorted(path.name for path in dist.iterdir()) == sorted([name, *unrelated])
 
 
-@pytest.mark.parametrize(("sdk_version", "warns"), [("1.12.0", True), ("1.15.0", False), ("1.16.0.dev0", False)])
+@pytest.mark.parametrize(
+    ("sdk_version", "warns"),
+    [
+        ("1.12.0", True),
+        ("1.14.9", True),
+        ("1.15.0rc1", True),
+        ("1.15.0.dev0", True),
+        ("1.15", False),
+        ("1.15.0", False),
+        ("1.15.0.post1", False),
+        ("1.16.0.dev0", False),
+        ("2.0", False),
+        ("unknown", True),
+    ],
+)
 def test_warn_old_sdk(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], sdk_version: str, warns: bool
 ) -> None:

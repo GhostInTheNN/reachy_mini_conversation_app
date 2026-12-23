@@ -11,12 +11,17 @@ later: older releases rewrite pyproject.toml through ``toml``, which still
 builds but drops its comments and layout (the script warns).
 
 The build refuses a dirty working tree unless ``--allow-dirty`` is passed, and
-stamps the built pyproject with ``<upstream version>+local.<short sha>``
+stamps the built pyproject with ``<upstream version>+local.g<short sha>``
 (``.dirty`` appended for a dirty build), so every wheel names its commit.
 
 The build directory is only ever deleted when it holds the marker file a
 previous run wrote (``.local-app-build``); otherwise it must be missing or
-empty. The repository, its ancestors and the home directory are always refused.
+empty. Always refused: the repository and its parents, the home directory and
+its parents, anything under ``src/``, and a directory inside the repository
+that git does not ignore or that holds tracked files.
+
+Each wheel build removes older ``reachy_mini_local-*.whl`` files from the dist
+directory, so it only ever holds the wheel printed after ``Wheel:``.
 
 Usage::
 
@@ -77,22 +82,60 @@ def _git(repo: Path, *args: str) -> str:
     return _run(["git", *args], cwd=repo, capture=True)
 
 
+def _same_path(first: Path, second: Path) -> bool:
+    """Tell whether two resolved paths name the same file, also on case-insensitive filesystems."""
+    if first.exists() and second.exists():
+        return os.path.samefile(first, second)
+    return os.path.normcase(first) == os.path.normcase(second)
+
+
+def _relative_within(path: Path, ancestor: Path) -> Path | None:
+    """Return ``path`` relative to ``ancestor`` when it is ``ancestor`` or inside it, else None."""
+    for candidate in (path, *path.parents):
+        if _same_path(candidate, ancestor):
+            return path.relative_to(candidate)
+    return None
+
+
+def _git_ignores(repo: Path, relative_dir: Path) -> bool:
+    """Tell whether git ignores the directory ``relative_dir`` of ``repo`` (it need not exist yet)."""
+    command = ["git", "check-ignore", "-q", "--", f"{relative_dir.as_posix()}/"]
+    try:
+        result = subprocess.run(command, cwd=repo, capture_output=True)
+    except FileNotFoundError as exc:
+        raise BuildError("git not found; install it or put it on PATH") from exc
+    if result.returncode not in (0, 1):
+        raise BuildError(f"git check-ignore failed (exit {result.returncode}): {result.stderr.decode().strip()}")
+    return result.returncode == 0
+
+
 def check_build_dir(target: Path, repo_root: Path = REPO_ROOT, home: Path | None = None) -> bool:
     """Refuse a build directory this script must not delete; return True when it holds an earlier build.
 
-    The repository, any of its ancestors, the home directory (and its ancestors) and anything under
-    ``src/`` are always refused. An existing directory must be empty or carry the marker a previous run
-    wrote, so a mistyped ``--build-dir`` never wipes unrelated files.
+    Always refused: the repository and its parents, the home directory and its parents, anything under
+    ``src/``, and a directory inside the repository that git does not ignore or that holds tracked files
+    (its files would be copied into the build and make the tree dirty). An existing directory must be
+    empty or carry the marker a previous run wrote, so a mistyped ``--build-dir`` never wipes unrelated
+    files. Paths are compared as files, not text, so case-insensitive filesystems are covered too.
     """
     target = target.resolve()
     repo_root = repo_root.resolve()
     home = (home if home is not None else Path.home()).resolve()
-    if repo_root.is_relative_to(target):
+    if _relative_within(repo_root, target) is not None:
         raise BuildError(f"--build-dir {target} is the repository or one of its parents")
-    if home.is_relative_to(target):
+    if _relative_within(home, target) is not None:
         raise BuildError(f"--build-dir {target} is the home directory or one of its parents")
-    if target.is_relative_to(repo_root / "src"):
+    if _relative_within(target, repo_root / "src") is not None:
         raise BuildError("--build-dir must not be inside src/")
+    inside_repo = _relative_within(target, repo_root)
+    if inside_repo is not None:
+        if _git(repo_root, "ls-files", "--", inside_repo.as_posix()).strip():
+            raise BuildError(f"--build-dir {target} holds files tracked by git")
+        if not _git_ignores(repo_root, inside_repo):
+            raise BuildError(
+                f"--build-dir {target} is inside the repository but not ignored by git; "
+                "use a directory under build/ or outside the repository"
+            )
     if not target.exists():
         return False
     if not target.is_dir():
@@ -117,18 +160,27 @@ def prepare_build_dir(target: Path) -> None:
 
 
 def source_version_suffix(repo: Path, allow_dirty: bool) -> str:
-    """Return the PEP 440 local version label for the source tree: ``local.<short sha>`` plus ``.dirty``."""
+    """Return the PEP 440 local version label for the source tree: ``local.g<short sha>`` plus ``.dirty``.
+
+    The ``g`` prefix (as setuptools-scm uses) keeps a digits-only sha from being normalised as a number.
+    """
+    toplevel = Path(_git(repo, "rev-parse", "--show-toplevel").strip()).resolve()
+    if not _same_path(toplevel, repo.resolve()):
+        raise BuildError(f"{repo} is not the top of its git checkout ({toplevel} is)")
     sha = _git(repo, "rev-parse", "--short", "HEAD").strip()
-    dirty = bool(_git(repo, "status", "--porcelain").strip())
+    dirty = bool(_git(repo, "status", "--porcelain", "--untracked-files=normal").strip())
     if dirty and not allow_dirty:
         raise BuildError("the working tree has uncommitted changes; commit them or pass --allow-dirty")
-    return f"local.{sha}" + (".dirty" if dirty else "")
+    return f"local.g{sha}" + (".dirty" if dirty else "")
 
 
 def stamp_version(tree: Path, local_label: str) -> str:
     """Append the local version label to the built tree's project version and return the new version."""
     pyproject = tree / "pyproject.toml"
-    upstream_version = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    project = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project", {})
+    upstream_version = project.get("version")
+    if "version" in project.get("dynamic", []) or not isinstance(upstream_version, str):
+        raise BuildError("pyproject.toml: no static [project] version to stamp")
     if "+" in upstream_version:
         raise BuildError(f"pyproject.toml: version {upstream_version!r} already has a local label")
     version = f"{upstream_version}+{local_label}"
@@ -152,10 +204,23 @@ def check_build_tools(no_wheel: bool) -> None:
     raise BuildError("building the wheel needs uv on PATH or the 'build' package; install one or pass --no-wheel")
 
 
-def _version_tuple(version: str) -> tuple[int, ...]:
-    """Return the leading numeric release of a version string, e.g. (1, 16, 0) for '1.16.0.dev0'."""
-    match = re.match(r"\d+(?:\.\d+)*", version)
-    return tuple(int(part) for part in match[0].split(".")) if match else ()
+def _older_than(version: str, minimum: tuple[int, ...]) -> bool:
+    """Tell whether ``version`` sorts before the ``minimum`` final release.
+
+    A pre-release or dev release of the minimum itself (``1.15.0rc1``, ``1.15.0.dev0``) is older; a post
+    release or local version of it is not. A version this cannot parse counts as older.
+    """
+    match = re.match(r"(\d+(?:\.\d+)*)(.*)", version.strip())
+    if not match:
+        return True
+    release = [int(part) for part in match[1].split(".")]
+    floor = list(minimum)
+    width = max(len(release), len(floor))
+    release += [0] * (width - len(release))
+    floor += [0] * (width - len(floor))
+    if release != floor:
+        return release < floor
+    return re.match(r"[-_.]?(a|b|c|rc|alpha|beta|pre|preview|dev)", match[2], re.IGNORECASE) is not None
 
 
 def warn_old_sdk() -> None:
@@ -164,7 +229,7 @@ def warn_old_sdk() -> None:
         sdk_version = importlib.metadata.version("reachy-mini")
     except importlib.metadata.PackageNotFoundError:
         return  # rename_package reports the missing SDK
-    if _version_tuple(sdk_version) < MIN_SDK_VERSION:
+    if _older_than(sdk_version, MIN_SDK_VERSION):
         minimum = ".".join(map(str, MIN_SDK_VERSION))
         print(
             f"build_local_app: warning: reachy-mini {sdk_version} is older than {minimum}; "
@@ -285,7 +350,8 @@ def build_wheel(tree: Path, dist_dir: Path) -> Path:
     """Build a wheel from the renamed tree with uv when available, else with ``python -m build``.
 
     The wheel is built into an empty scratch directory and then moved into ``dist_dir``, so the path
-    returned is exactly the wheel this run built, even when an older wheel of the same name was there.
+    returned is exactly the wheel this run built. Older ``reachy_mini_local-*.whl`` files in ``dist_dir``
+    are removed first (nothing else there is touched), so a glob over it can only match this wheel.
     """
     dist_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dist_dir, prefix=".build-") as scratch:
@@ -298,6 +364,9 @@ def build_wheel(tree: Path, dist_dir: Path) -> Path:
         built = list(Path(scratch).glob(f"{APP_NAME}-*.whl"))
         if len(built) != 1:
             raise BuildError(f"expected 1 {APP_NAME} wheel from the build, found {len(built)}")
+        for old_wheel in dist_dir.glob(f"{APP_NAME}-*.whl"):
+            old_wheel.unlink()
+            print(f"Removed older wheel: {old_wheel}")
         wheel = dist_dir / built[0].name
         os.replace(built[0], wheel)
     return wheel
