@@ -673,6 +673,43 @@ async def test_build_realtime_client_local_prefers_realtime_api_key(
     assert client_kwargs["api_key"] == expected_api_key
 
 
+@pytest.mark.parametrize(
+    ("realtime_api_key", "hf_token", "expected_source"),
+    [
+        ("realtime-secret-value", "hf-secret-value", "REALTIME_API_KEY"),
+        ("  ", "hf-secret-value", "HF_TOKEN"),
+        (None, None, "none"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_build_realtime_client_local_logs_bearer_source_not_value(
+    monkeypatch: Any,
+    caplog: pytest.LogCaptureFixture,
+    realtime_api_key: str | None,
+    hf_token: str | None,
+    expected_source: str,
+) -> None:
+    """Local mode logs which setting supplied the bearer, once, and never the key or token itself."""
+    client_kwargs: dict[str, Any] = {}
+    monkeypatch.setattr(hf_mod, "AsyncOpenAI", _fake_openai_client(client_kwargs))
+    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
+    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://127.0.0.1:8765/v1/realtime")
+    monkeypatch.setattr(config, "REALTIME_API_KEY", realtime_api_key)
+    monkeypatch.setattr(config, "HF_TOKEN", hf_token)
+    monkeypatch.setattr(hf_mod, "get_token", lambda: "hf-cached-value")
+
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+
+    with caplog.at_level(logging.DEBUG, logger=hf_mod.logger.name):
+        await handler._build_realtime_client()
+
+    bearer_lines = [r.getMessage() for r in caplog.records if "bearer" in r.getMessage().lower()]
+    assert len(bearer_lines) == 1
+    assert bearer_lines[0].startswith(f"Local realtime endpoint bearer: {expected_source}")
+    for secret in ("realtime-secret-value", "hf-secret-value", "hf-cached-value"):
+        assert secret not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_build_realtime_client_deployed_ignores_realtime_api_key(monkeypatch: Any) -> None:
     """REALTIME_API_KEY is for self-hosted endpoints only: the deployed proxy keeps using the Hugging Face token."""
