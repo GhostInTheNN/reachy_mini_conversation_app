@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -1429,27 +1430,6 @@ async def _run_sender(handler: HuggingFaceRealtimeHandler, settle: float = 0.05)
 
 
 @pytest.mark.asyncio
-async def test_declined_tool_followup_is_not_retried(monkeypatch: Any) -> None:
-    """A follow-up the server no longer needs is dropped, unlike one that met an active response."""
-    monkeypatch.setattr(hf_mod, "_RESPONSE_REJECTION_RETRY_DELAY", 0.0)
-    handler = _plain_handler()
-
-    def decline(**_kw: Any) -> None:
-        handler._last_response_dropped = True
-        handler._response_started_or_rejected_event.set()
-
-    handler.connection = _sender_connection(decline)
-    await handler._pending_responses.put({"response": {"metadata": {"s2s_tool_followup_call_ids": '["c1"]'}}})
-
-    await _run_sender(handler)
-
-    handler.connection.response.create.assert_awaited_once()
-    event_id = handler.connection.response.create.await_args.kwargs["event_id"]
-    assert event_id.startswith("rc_")
-    assert handler._explicit_response_pending is False
-
-
-@pytest.mark.asyncio
 async def test_queued_tool_followup_is_dropped_once_the_user_takes_a_turn() -> None:
     """The reply to the user's turn answers the tool outputs; the follow-up waiting behind it would speak twice."""
     handler = _plain_handler()
@@ -1512,23 +1492,311 @@ async def test_empty_requests_coalesce_without_swallowing_others() -> None:
     assert sent == [None, followup["response"]]
 
 
+_FOLLOWUP = {"response": {"metadata": {"s2s_tool_followup_call_ids": '["c1"]'}}}
+
+
+class _ScriptedConn:
+    """A realtime connection whose events are pushed by the test or by its own response.create."""
+
+    def __init__(self, on_create: Callable[[int, dict[str, Any]], list[_FakeEvent]]) -> None:
+        """Answer the n-th response.create (from 1) with the events ``on_create`` returns."""
+        self.events: asyncio.Queue[_FakeEvent | None] = asyncio.Queue()
+        self.created: list[dict[str, Any]] = []
+        self._on_create = on_create
+        self.session = SimpleNamespace(update=AsyncMock())
+        self.input_audio_buffer = SimpleNamespace(append=AsyncMock())
+        self.conversation = SimpleNamespace(item=SimpleNamespace(create=AsyncMock(), delete=AsyncMock()))
+        self.response = SimpleNamespace(create=self._create, cancel=AsyncMock())
+
+    async def _create(self, **kwargs: Any) -> None:
+        self.created.append(kwargs)
+        for event in self._on_create(len(self.created), kwargs):
+            self.events.put_nowait(event)
+
+    def push(self, *events: _FakeEvent) -> None:
+        for event in events:
+            self.events.put_nowait(event)
+
+    async def __aenter__(self) -> "_ScriptedConn":
+        return self
+
+    async def __aexit__(self, *_args: Any) -> bool:
+        return False
+
+    async def close(self) -> None:
+        pass
+
+    def __aiter__(self) -> "_ScriptedConn":
+        return self
+
+    async def __anext__(self) -> _FakeEvent:
+        event = await self.events.get()
+        if event is None:
+            raise StopAsyncIteration
+        return event
+
+
+def _error(code: str, event_id: str | None, message: str = "x") -> _FakeEvent:
+    return _FakeEvent("error", error=SimpleNamespace(message=message, code=code, event_id=event_id))
+
+
+def _reply(response_id: str, metadata: dict[str, str] | None = None) -> list[_FakeEvent]:
+    response = SimpleNamespace(id=response_id, metadata=metadata)
+    return [_FakeEvent("response.created", response=response), _FakeEvent("response.done", response=response)]
+
+
+def _echo_reply(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+    """Accept every request and echo its metadata, as speech-to-speech does."""
+    return _reply(f"r{n}", (kwargs.get("response") or {}).get("metadata"))
+
+
+async def _until(condition: Callable[[], bool], timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        await asyncio.sleep(0.005)
+
+
+async def _scripted_session(
+    monkeypatch: Any, on_create: Callable[[int, dict[str, Any]], list[_FakeEvent]] | _ScriptedConn, greeting: str = ""
+) -> tuple[HuggingFaceRealtimeHandler, _ScriptedConn, "asyncio.Task[None]"]:
+    handler = _session_handler(monkeypatch, ())
+    monkeypatch.setattr(hf_mod, "get_session_greeting_prompt", lambda: greeting)
+    monkeypatch.setattr(hf_mod, "_RESPONSE_REJECTION_RETRY_DELAY", 0.0)
+    conn = on_create if isinstance(on_create, _ScriptedConn) else _ScriptedConn(on_create)
+    handler.client = SimpleNamespace(realtime=SimpleNamespace(connect=lambda **_kw: conn))
+    task = asyncio.create_task(handler._run_realtime_session())
+    await _until(lambda: handler.connection is conn)
+    return handler, conn, task
+
+
+async def _end_session(conn: _ScriptedConn, task: "asyncio.Task[None]") -> None:
+    conn.push(None)  # type: ignore[arg-type]
+    await asyncio.wait_for(task, timeout=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["tool_followup_already_answered", "function_call_output_pending"])
+async def test_declined_tool_followup_is_dropped_and_the_next_request_still_goes(monkeypatch: Any, code: str) -> None:
+    """A follow-up the server no longer needs is not retried or shown; the request behind it is sent."""
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        return [_error(code, kwargs["event_id"])] if n == 1 else _reply(f"r{n}")
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    await handler._pending_responses.put(dict(_FOLLOWUP))
+    await handler._pending_responses.put({})
+    await _until(lambda: len(conn.created) == 2 and handler._response_done_event.is_set())
+    await asyncio.sleep(0.05)
+    await _end_session(conn, task)
+
+    assert [c.get("response") for c in conn.created] == [_FOLLOWUP["response"], None]
+    assert all(c["event_id"].startswith("rc_") for c in conn.created)
+    assert _messages(_drain(handler)) == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "code", ["tool_followup_already_answered", "tool_followup_user_turn_open", "function_call_output_pending"]
+    "settle",
+    [
+        _FakeEvent("input_audio_buffer.committed", item_id="u1"),
+        _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="  ", item_id="u1"),
+        None,  # no event at all: the retry timer
+    ],
+    ids=["committed", "empty-transcript", "timer"],
 )
-async def test_run_session_declined_tool_followup_is_internal(monkeypatch: Any, code: str) -> None:
-    """speech-to-speech declining a follow-up it no longer needs is dropped quietly."""
-    handler = _session_handler(
-        monkeypatch,
-        (_FakeEvent("error", error=SimpleNamespace(message="x", code=code, event_id="rc_1")),),
-    )
+async def test_followup_declined_during_the_users_turn_is_sent_once_the_turn_settles(
+    monkeypatch: Any, settle: _FakeEvent | None
+) -> None:
+    """A cough mid-tool opens a turn that comes to nothing: the follow-up must still be asked for."""
+    monkeypatch.setattr(hf_mod, "_PARKED_FOLLOWUP_RETRY_S", 0.05 if settle is None else 30.0)
 
-    await handler._run_realtime_session()
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        return [_error("tool_followup_user_turn_open", kwargs["event_id"])] if n == 1 else _reply(f"r{n}")
 
-    assert handler._last_response_dropped is True
-    assert handler._last_response_rejected is False
-    assert handler._response_started_or_rejected_event.is_set()
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    await handler._pending_responses.put(dict(_FOLLOWUP))
+    await _until(lambda: len(conn.created) == 1)
+    await asyncio.sleep(0.02)
+    assert handler._parked_followup is not None
+    if settle is not None:
+        conn.push(settle)
+    await _until(lambda: len(conn.created) == 2)
+    await _end_session(conn, task)
+
+    assert conn.created[1]["response"] == _FOLLOWUP["response"]
     assert _messages(_drain(handler)) == []
+
+
+@pytest.mark.asyncio
+async def test_followup_declined_during_the_users_turn_is_dropped_when_the_user_says_something(
+    monkeypatch: Any,
+) -> None:
+    """A turn with words gets its own reply, which answers the tool outputs."""
+    monkeypatch.setattr(hf_mod, "_PARKED_FOLLOWUP_RETRY_S", 0.02)
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        return [_error("tool_followup_user_turn_open", kwargs["event_id"])]
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    await handler._pending_responses.put(dict(_FOLLOWUP))
+    await _until(lambda: len(conn.created) == 1)
+    conn.push(_FakeEvent("conversation.item.input_audio_transcription.completed", transcript="hi", item_id="u1"))
+    await _until(lambda: handler._user_turns == 1)
+    conn.push(_FakeEvent("input_audio_buffer.committed", item_id="u1"))
+    await asyncio.sleep(0.1)
+    await _end_session(conn, task)
+
+    assert len(conn.created) == 1
+    assert handler._parked_followup is None
+
+
+@pytest.mark.asyncio
+async def test_parked_followup_timer_gives_up_after_a_few_tries(monkeypatch: Any) -> None:
+    """The retry timer is bounded; the follow-up then waits for the turn to settle."""
+    monkeypatch.setattr(hf_mod, "_PARKED_FOLLOWUP_RETRY_S", 0.01)
+    monkeypatch.setattr(hf_mod, "_PARKED_FOLLOWUP_MAX_RETRIES", 2)
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        return [_error("tool_followup_user_turn_open", kwargs["event_id"])] if n <= 3 else _reply(f"r{n}")
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    await handler._pending_responses.put(dict(_FOLLOWUP))
+    await _until(lambda: len(conn.created) == 3)
+    await asyncio.sleep(0.1)
+    assert len(conn.created) == 3 and handler._parked_followup is not None
+    conn.push(_FakeEvent("input_audio_buffer.committed", item_id="u1"))
+    await _until(lambda: len(conn.created) == 4)
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_request_declined_while_a_tool_runs_is_sent_once_the_batch_completes(monkeypatch: Any) -> None:
+    """A say() meeting an unanswered tool call is neither dropped nor shown: it goes after the tool's output."""
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        return [_error("function_call_output_pending", kwargs["event_id"])] if n == 1 else _echo_reply(n, kwargs)
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    handler._in_flight_tool_calls = {"c1"}
+    await handler._pending_responses.put({})
+    await _until(lambda: handler._deferred_creates == [{}])
+    assert len(conn.created) == 1
+
+    await handler._handle_tool_result(_tool_done("c1"))
+    await _until(lambda: len(conn.created) == 3)
+    await _end_session(conn, task)
+
+    assert _is_followup(conn.created[1]) and conn.created[2].get("response") is None
+    assert not any("[error]" in m["content"] for m in _messages(_drain(handler)))
+
+
+def _is_followup(kwargs: dict[str, Any]) -> bool:
+    return hf_mod._is_tool_followup(kwargs)
+
+
+@pytest.mark.asyncio
+async def test_request_declined_with_no_tool_running_is_shown(monkeypatch: Any) -> None:
+    """With no tool left to answer, the refusal is an error as before, and not retried."""
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        return [_error("function_call_output_pending", kwargs["event_id"], "outputs pending")]
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    await handler._pending_responses.put({})
+    await _until(lambda: any("[error]" in m["content"] for m in _messages(list(handler.output_queue._queue))))
+    await asyncio.sleep(0.05)
+    await _end_session(conn, task)
+
+    assert len(conn.created) == 1
+    assert handler._deferred_creates == []
+    assert {"role": "assistant", "content": "[error] outputs pending"} in _messages(_drain(handler))
+
+
+@pytest.mark.asyncio
+async def test_late_error_for_an_earlier_request_is_ignored(monkeypatch: Any) -> None:
+    """A rejection naming another response.create must not make the current one retry."""
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        return [
+            _error("conversation_already_has_active_response", "rc_old"),
+            _error("tool_followup_already_answered", "rc_old"),
+            *_reply(f"r{n}"),
+        ]
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    await handler._pending_responses.put(dict(_FOLLOWUP))
+    await _until(lambda: len(conn.created) == 1 and handler._response_done_event.is_set())
+    await asyncio.sleep(0.05)
+    await _end_session(conn, task)
+
+    assert len(conn.created) == 1
+    assert handler._last_response_rejected is False and handler._last_response_declined is None
+    assert _messages(_drain(handler)) == []
+
+
+@pytest.mark.asyncio
+async def test_greeting_prompt_is_deleted_on_its_own_reply_through_the_session(monkeypatch: Any) -> None:
+    """A reply to the user who spoke first leaves the prompt; the greeting's own reply deletes it."""
+    deletes_before_retry: list[int] = []
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        if n == 1:  # the user spoke first: their reply is under way
+            return [_error("conversation_already_has_active_response", kwargs["event_id"]), *_reply("r-user")]
+        deletes_before_retry.append(conn.conversation.item.delete.await_count)
+        return _echo_reply(n, kwargs)
+
+    conn = _ScriptedConn(on_create)
+    handler, _, task = await _scripted_session(monkeypatch, conn, greeting="Say hello")
+    (item_call,) = conn.conversation.item.create.await_args_list
+    item_id = item_call.kwargs["item"]["id"]
+    await _until(lambda: len(conn.created) == 2 and handler._greeting_item_id is None)
+    await _end_session(conn, task)
+
+    assert deletes_before_retry == [0]  # the user's reply did not delete it
+    conn.conversation.item.delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
+
+
+@pytest.mark.asyncio
+async def test_greeting_prompt_is_deleted_by_a_server_that_does_not_echo_metadata(monkeypatch: Any) -> None:
+    """Without echoed metadata, the reply to the greeting's accepted request still deletes the prompt."""
+    handler, conn, task = await _scripted_session(monkeypatch, lambda n, _kw: _reply(f"r{n}"), greeting="Say hello")
+    item_id = conn.conversation.item.create.await_args.kwargs["item"]["id"]
+    await _until(lambda: handler._greeting_item_id is None)
+    await _end_session(conn, task)
+
+    conn.conversation.item.delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
+
+
+@pytest.mark.asyncio
+async def test_greeting_prompt_is_deleted_when_its_request_is_given_up(monkeypatch: Any) -> None:
+    """Rejected every time, the greeting gets no reply: its prompt must not stay as the user's first words."""
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        return [_error("conversation_already_has_active_response", kwargs["event_id"])]
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create, greeting="Say hello")
+    item_id = conn.conversation.item.create.await_args.kwargs["item"]["id"]
+    await _until(lambda: handler._greeting_item_id is None)
+    await _end_session(conn, task)
+
+    assert len(conn.created) == 5
+    conn.conversation.item.delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
+
+
+@pytest.mark.asyncio
+async def test_greeting_prompt_is_deleted_when_an_nfc_transition_drops_its_request() -> None:
+    """A greeting request dropped before it is queued deletes its prompt."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler.connection.conversation.item.delete = AsyncMock()
+    handler._nfc_transition = True
+
+    await handler._send_startup_greeting_prompt()
+
+    item_id = handler.connection.conversation.item.create.await_args.kwargs["item"]["id"]
+    assert handler._pending_responses.empty()
+    handler.connection.conversation.item.delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
 
 
 @pytest.mark.asyncio
