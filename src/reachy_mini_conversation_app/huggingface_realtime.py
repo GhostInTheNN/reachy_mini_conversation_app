@@ -107,10 +107,8 @@ _TOOL_FOLLOWUP_DROP_CODES: Final[frozenset[str]] = frozenset(
 _RESPONSE_CREATE_ERROR_CODES: Final[frozenset[str]] = _TOOL_FOLLOWUP_DROP_CODES | {
     "conversation_already_has_active_response"
 }
-# A follow-up declined while the user's turn is open waits for the turn to commit or come
-# to nothing; until then it is also tried again this often, this many times.
-_PARKED_FOLLOWUP_RETRY_S: Final[float] = 1.0
-_PARKED_FOLLOWUP_MAX_RETRIES: Final[int] = 5
+# Requests held until a tool batch is complete; past this many the oldest is dropped.
+_MAX_DEFERRED_CREATES: Final[int] = 8
 # Client event ids, echoed in error.event_id, tell which request an error answers.
 _RESPONSE_CREATE_EVENT_PREFIX: Final[str] = "rc_"
 _GREETING_DELETE_EVENT_PREFIX: Final[str] = "del_greet_"
@@ -138,6 +136,15 @@ def _create_metadata(kwargs: dict[str, Any]) -> dict[str, Any]:
 def _is_tool_followup(kwargs: dict[str, Any]) -> bool:
     """Whether queued response.create kwargs are a tool follow-up."""
     return _TOOL_FOLLOWUP_METADATA_KEY in _create_metadata(kwargs)
+
+
+def _followup_call_ids(kwargs: dict[str, Any]) -> set[str]:
+    """Return the call ids a queued tool follow-up names."""
+    try:
+        call_ids = json.loads(_create_metadata(kwargs).get(_TOOL_FOLLOWUP_METADATA_KEY) or "[]")
+    except (TypeError, ValueError):
+        return set()
+    return {c for c in call_ids if isinstance(c, str)} if isinstance(call_ids, list) else set()
 
 
 def _greeting_item_of(kwargs: dict[str, Any]) -> str | None:
@@ -291,11 +298,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._greeting_create_event_id: str | None = None
         self._greeting_create_refused = False
         # A tool follow-up declined while the user's turn was open, with the user turn count then.
+        # speech-to-speech answers that decline only while a turn is open, and every such turn
+        # ends with input_audio_buffer.committed, so the turn's end sends it again.
         self._parked_followup: dict[str, Any] | None = None
         self._parked_followup_turns = 0
-        self._parked_followup_retries = 0
-        self._parked_followup_origin: dict[str, Any] | None = None
-        self._parked_followup_timer: asyncio.TimerHandle | None = None
+        # User turns that ended (committed, or transcribed to nothing).
+        self._turn_settles = 0
         # Requests declined because a tool batch had no output yet; sent once it is complete.
         self._deferred_creates: list[dict[str, Any]] = []
         # Completed user turns; a tool follow-up queued before the latest one is stale.
@@ -828,13 +836,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 await self.connection.response.cancel()
             except Exception:
                 pass
-        while not self._pending_responses.empty():
-            try:
-                self._pending_responses.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-        self._drop_parked_followup()
-        self._deferred_creates.clear()
+        self._forget_held_requests()
 
     async def stop_current_speech(self) -> None:
         """Cancel any in-flight LLM response and wait for buffered audio to finish playing."""
@@ -1157,6 +1159,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._response_started_or_rejected_event.clear()
                 event_id = f"{_RESPONSE_CREATE_EVENT_PREFIX}{uuid.uuid4().hex[:16]}"
                 self._pending_create_event_id = event_id
+                turn_settles = self._turn_settles
                 if greeting_item_id is not None:
                     self._greeting_create_event_id = event_id
                     self._greeting_create_refused = False
@@ -1178,7 +1181,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 declined = self._last_response_declined
                 if declined is not None:
                     self._explicit_response_pending = False
-                    settled = await self._handle_declined_create(kwargs, declined, is_tool_followup, user_turns)
+                    settled = await self._handle_declined_create(
+                        kwargs, declined, is_tool_followup, user_turns, turn_settles
+                    )
                     break
 
                 # Check if the receiver loop observed an asynchronous rejection.
@@ -1207,7 +1212,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 declined = self._last_response_declined
                 if declined is not None:
                     self._explicit_response_pending = False
-                    settled = await self._handle_declined_create(kwargs, declined, is_tool_followup, user_turns)
+                    settled = await self._handle_declined_create(
+                        kwargs, declined, is_tool_followup, user_turns, turn_settles
+                    )
                     break
                 if self._last_response_rejected:
                     settled = False
@@ -1223,22 +1230,38 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 await self._delete_greeting_prompt(greeting_item_id)
 
     async def _handle_declined_create(
-        self, kwargs: dict[str, Any], declined: tuple[str, str], is_tool_followup: bool, user_turns: int
+        self,
+        kwargs: dict[str, Any],
+        declined: tuple[str, str],
+        is_tool_followup: bool,
+        user_turns: int,
+        turn_settles: int,
     ) -> bool:
         """Deal with a response.create the server declined; return False if it is given up."""
         code, message = declined
+        if self._nfc_transition:
+            logger.debug("Declined response.create dropped during the NFC transition")
+            return False
         if is_tool_followup:
-            if code == _TOOL_FOLLOWUP_USER_TURN_OPEN:
+            if code != _TOOL_FOLLOWUP_USER_TURN_OPEN:
+                logger.debug("Tool follow-up not needed (%s); dropped", code)
+            elif self._user_turns != user_turns:
+                logger.debug("Dropping a tool follow-up the user's newer turn answers")
+            elif self._turn_settles != turn_settles:
+                # The turn ended while the decline was on its way.
+                await self._requeue_response(kwargs)
+            else:
                 logger.debug("Tool follow-up waits for the user's turn to end")
                 self._park_tool_followup(kwargs, user_turns)
-            else:
-                logger.debug("Tool follow-up not needed (%s); dropped", code)
             return True
         if code == _FUNCTION_CALL_OUTPUT_PENDING and self._tools_pending():
             # Any in-band request is declined while a tool batch has no output; ask again once it has.
             logger.debug("Request waits for the running tools to finish")
-            self._deferred_creates.append(kwargs)
+            await self._defer_create(kwargs)
             return True
+        # Left as is: if the batch's last output went out while this decline was on its way,
+        # no tool is pending and the request is shown as an error, as before; the batch's
+        # follow-up still answers its user item.
         logger.error("Realtime error [%s]: %s", code, message)
         await self.output_queue.put(AdditionalOutputs({"role": "assistant", "content": f"[error] {message}"}))
         return False
@@ -1247,35 +1270,48 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Whether a tool call may still deliver an output."""
         return bool(self._in_flight_tool_calls or self.tool_manager.get_running_tools())
 
-    def _park_tool_followup(self, kwargs: dict[str, Any], user_turns: int) -> None:
-        """Keep a follow-up declined during the user's turn, to send again once the turn is settled."""
-        if self._user_turns != user_turns:
+    async def _defer_create(self, kwargs: dict[str, Any]) -> None:
+        """Hold a request until the tool batch is complete."""
+        self._deferred_creates.append(kwargs)
+        if len(self._deferred_creates) > _MAX_DEFERRED_CREATES:
+            oldest = self._deferred_creates.pop(0)
+            logger.warning("Too many requests waiting for running tools; dropping the oldest")
+            await self._delete_greeting_prompt(_greeting_item_of(oldest))
+
+    async def _requeue_response(self, kwargs: dict[str, Any]) -> None:
+        """Queue a held request again, unless it may no longer speak."""
+        if self._nfc_transition or self._finishing_speech or self.connection is None:
+            logger.debug("Dropping a held response.create")
+            await self._delete_greeting_prompt(_greeting_item_of(kwargs))
             return
-        if self._parked_followup_origin is not kwargs:
-            self._parked_followup_origin = kwargs
-            self._parked_followup_retries = 0
-        self._drop_parked_followup()
+        self._pending_responses.put_nowait(kwargs)
+
+    def _park_tool_followup(self, kwargs: dict[str, Any], user_turns: int) -> None:
+        """Keep a follow-up declined during the user's turn, to send again once the turn ends."""
+        parked = self._parked_followup
+        if parked is not None and self._parked_followup_turns == user_turns:
+            # Two batches waiting on the same turn: one follow-up answers both.
+            marker = _tool_followup_metadata(_followup_call_ids(parked) | _followup_call_ids(kwargs))
+            if marker is not None:
+                kwargs = {"response": {"metadata": {_TOOL_FOLLOWUP_METADATA_KEY: marker}}}
         self._parked_followup = kwargs
         self._parked_followup_turns = user_turns
-        if self._parked_followup_retries < _PARKED_FOLLOWUP_MAX_RETRIES:
-            self._parked_followup_retries += 1
-            self._parked_followup_timer = asyncio.get_running_loop().call_later(
-                _PARKED_FOLLOWUP_RETRY_S, self._resume_parked_followup
-            )
 
-    def _resume_parked_followup(self) -> None:
-        """Queue the parked follow-up again, unless a user turn has answered it since."""
-        kwargs, turns = self._parked_followup, self._parked_followup_turns
-        self._drop_parked_followup()
-        if kwargs is not None and turns == self._user_turns:
-            self._pending_responses.put_nowait(kwargs)
+    async def _resume_parked_followup(self) -> None:
+        """Queue the parked follow-up again, unless a user turn with words has answered it since."""
+        kwargs, self._parked_followup = self._parked_followup, None
+        if kwargs is not None and self._parked_followup_turns == self._user_turns:
+            await self._requeue_response(kwargs)
 
     def _drop_parked_followup(self) -> None:
-        """Forget the parked follow-up and its retry timer."""
+        """Forget the parked follow-up."""
         self._parked_followup = None
-        if self._parked_followup_timer is not None:
-            self._parked_followup_timer.cancel()
-            self._parked_followup_timer = None
+
+    def _forget_held_requests(self) -> None:
+        """Drop every queued, parked and deferred response.create: they belong to a session that is over."""
+        self._drop_queued_responses(lambda _queued: True)
+        self._drop_parked_followup()
+        self._deferred_creates.clear()
 
     def _drop_queued_responses(self, should_drop: Callable[[dict[str, Any]], bool]) -> None:
         """Remove the queued response.create requests matching ``should_drop``, keeping the others in order."""
@@ -1428,6 +1464,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 )
                 call_ids = self._tool_batch_call_ids
                 self._reset_tool_batch()
+                # Requests declined while the batch had no output go first: a reply to them uses
+                # the outputs, and speech-to-speech then declines the follow-up as already answered.
+                deferred, self._deferred_creates = self._deferred_creates, []
+                for queued in deferred:
+                    await self._requeue_response(queued)
                 if needs_response:
                     # The call ids let the server tell a follow-up it no longer needs
                     # (already answered by a reply to the user) from one it does.
@@ -1436,10 +1477,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         await self._safe_response_create()
                     else:
                         await self._safe_response_create(response={"metadata": {_TOOL_FOLLOWUP_METADATA_KEY: marker}})
-                # Requests declined while the batch had no output can go now.
-                deferred, self._deferred_creates = self._deferred_creates, []
-                for queued in deferred:
-                    await self._pending_responses.put(queued)
 
         except ConnectionClosedError:
             logger.warning("Connection closed while sending tool result")
@@ -1558,8 +1595,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._greeting_item_id = None  # an old session's item doesn't exist here
             self._greeting_create_event_id = None
             self._pending_create_event_id = None
-            self._drop_parked_followup()
-            self._deferred_creates.clear()
+            self._forget_held_requests()  # before this session's greeting is queued
             self._active_response_id = None
             self._audio_response_id = None
             self._discarded_response_ids.clear()
@@ -1590,8 +1626,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         logger.debug("User speech started")
 
                     if event.type == "input_audio_buffer.committed":
-                        # The user's turn is settled: a follow-up declined while it was open can go.
-                        self._resume_parked_followup()
+                        # The user's turn ended: a follow-up declined while it was open can go.
+                        self._turn_settles += 1
+                        await self._resume_parked_followup()
 
                     if event.type == "input_audio_buffer.speech_stopped":
                         self._mark_activity("user_speech_stopped")
@@ -1684,7 +1721,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         if not transcript:
                             logger.debug("Ignoring empty user transcript")
                             # The turn came to nothing and answers no tool output.
-                            self._resume_parked_followup()
+                            self._turn_settles += 1
+                            await self._resume_parked_followup()
                             continue
 
                         self._turn_user_done_at = time.perf_counter()
@@ -1868,6 +1906,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             )
             finally:
                 self.connection = None
+                self._forget_held_requests()
                 self._reset_listening()
                 self._active_response_id = None
                 self._audio_response_id = None
@@ -1967,6 +2006,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._local_vad = None
         # Unblock the response sender worker so it can exit
         self._response_done_event.set()
+        self._forget_held_requests()
 
         # Stop background tool manager tasks (listener + cleanup)
         await self.tool_manager.shutdown()
