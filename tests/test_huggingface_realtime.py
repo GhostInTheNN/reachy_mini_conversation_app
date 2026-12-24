@@ -1287,8 +1287,8 @@ async def test_non_camera_tool_output_has_no_previous_item_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_greeting_prompt_is_deleted_once_answered() -> None:
-    """The startup greeting prompt leaves the conversation after its reply, once."""
+async def test_greeting_prompt_is_deleted_once_its_own_reply_is_done() -> None:
+    """The startup greeting prompt leaves the conversation after its own reply, once, and no other's."""
     handler = _plain_handler()
     handler.connection = _FakeConnection()
     handler.connection.conversation.item.delete = AsyncMock()
@@ -1297,11 +1297,286 @@ async def test_greeting_prompt_is_deleted_once_answered() -> None:
     (call,) = handler.connection.conversation.item.create.await_args_list
     item_id = call.kwargs["item"]["id"]
     assert item_id.startswith("greet_") and len(item_id) <= 32
+    greeting_create = handler._pending_responses.get_nowait()
+    assert greeting_create == {"response": {"metadata": {"greeting_item_id": item_id}}}
 
-    await handler._delete_answered_greeting_prompt()
-    await handler._delete_answered_greeting_prompt()
+    # A reply to the user who spoke before the greeting's response was created.
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(id="r-user", metadata=None))
+    handler.connection.conversation.item.delete.assert_not_awaited()
 
-    handler.connection.conversation.item.delete.assert_awaited_once_with(item_id=item_id)
+    greeting_reply = SimpleNamespace(id="r-greet", metadata={"greeting_item_id": item_id})
+    await handler._delete_answered_greeting_prompt(greeting_reply)
+    await handler._delete_answered_greeting_prompt(greeting_reply)
+
+    handler.connection.conversation.item.delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
+
+
+def _tool_done(call_id: str, tool_name: str = "dance", result: Any = None) -> ToolNotification:
+    return ToolNotification(
+        id=call_id,
+        tool_name=tool_name,
+        is_idle_tool_call=False,
+        status=ToolState.COMPLETED,
+        result={"ok": True} if result is None else result,
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_followup_names_the_call_ids_it_answers() -> None:
+    """The batch's follow-up carries speech-to-speech's marker: its call ids, sorted, as compact JSON."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler._in_flight_tool_calls = {"call_b", "call_a"}
+
+    await handler._handle_tool_result(_tool_done("call_b"))
+    assert handler._pending_responses.empty()
+    await handler._handle_tool_result(_tool_done("call_a"))
+
+    assert handler._pending_responses.get_nowait() == {
+        "response": {"metadata": {"s2s_tool_followup_call_ids": '["call_a","call_b"]'}}
+    }
+    assert handler._pending_responses.empty()
+    assert handler._tool_batch_call_ids == set()
+
+
+def test_tool_followup_marker_keeps_to_the_metadata_size_limit() -> None:
+    """Call ids that would push the marker past 512 characters are left out of it."""
+    call_ids = {f"call_{i:03d}_{'x' * 40}" for i in range(20)}
+    marker = hf_mod._tool_followup_metadata(call_ids)
+    assert marker is not None and len(marker) <= 512
+    marked = json.loads(marker)
+    assert marked == sorted(call_ids)[: len(marked)] and 0 < len(marked) < len(call_ids)
+    assert hf_mod._tool_followup_metadata(set()) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nfc_first", [True, False])
+async def test_nfc_tag_write_silences_the_whole_tool_batch(nfc_first: bool) -> None:
+    """A tag being written speaks through its own flow: a motion tool in the same batch asks for no follow-up."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler._in_flight_tool_calls = {"nfc", "move"}
+    nfc = _tool_done("nfc", hf_mod.ACCESSORY_PERSONALITY_TOOL_NAME, {"status": "writing"})
+    move = _tool_done("move", "move_head")
+
+    for note in (nfc, move) if nfc_first else (move, nfc):
+        await handler._handle_tool_result(note)
+
+    assert handler._pending_responses.empty()
+    assert handler._tool_batch_silent is False  # the next batch speaks again
+
+    handler._in_flight_tool_calls = {"next"}
+    await handler._handle_tool_result(_tool_done("next"))
+    assert not handler._pending_responses.empty()
+
+
+@pytest.mark.asyncio
+async def test_no_tool_followup_once_the_robot_is_going_to_sleep() -> None:
+    """After go_to_sleep's goodbye nothing may speak again."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler._in_flight_tool_calls = {"sleep"}
+    handler._finishing_speech = True
+
+    await handler._handle_tool_result(_tool_done("sleep", "go_to_sleep", {"status": "sleeping"}))
+
+    assert handler._pending_responses.empty()
+
+
+@pytest.mark.asyncio
+async def test_failed_camera_image_still_answers_the_call(monkeypatch: Any) -> None:
+    """A picture that cannot be sent must not leave the call unanswered: the output goes alone."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    monkeypatch.setattr(handler, "_send_camera_image", AsyncMock(side_effect=RuntimeError("too big")))
+    note = _tool_done("c1", "camera", {"b64_im": "QUJD"})
+
+    await handler._handle_tool_result(note)
+
+    (output_call,) = handler.connection.conversation.item.create.await_args_list
+    assert output_call.kwargs["item"]["type"] == "function_call_output"
+    assert "previous_item_id" not in output_call.kwargs
+    assert not handler._pending_responses.empty()
+
+
+@pytest.mark.asyncio
+async def test_closed_connection_while_sending_camera_image_still_drops_the_session(monkeypatch: Any) -> None:
+    """A closed connection is not swallowed by the image fallback."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    monkeypatch.setattr(handler, "_send_camera_image", AsyncMock(side_effect=hf_mod.ConnectionClosedError(None, None)))
+
+    await handler._handle_tool_result(_tool_done("c1", "camera", {"b64_im": "QUJD"}))
+
+    assert handler.connection is None
+    assert handler._pending_responses.empty()
+
+
+def _sender_connection(on_create: Any) -> Any:
+    connection = MagicMock()
+    connection.response.create = AsyncMock(side_effect=on_create)
+    return connection
+
+
+async def _run_sender(handler: HuggingFaceRealtimeHandler, settle: float = 0.05) -> None:
+    task = asyncio.create_task(handler._response_sender_loop())
+    await asyncio.sleep(settle)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_declined_tool_followup_is_not_retried(monkeypatch: Any) -> None:
+    """A follow-up the server no longer needs is dropped, unlike one that met an active response."""
+    monkeypatch.setattr(hf_mod, "_RESPONSE_REJECTION_RETRY_DELAY", 0.0)
+    handler = _plain_handler()
+
+    def decline(**_kw: Any) -> None:
+        handler._last_response_dropped = True
+        handler._response_started_or_rejected_event.set()
+
+    handler.connection = _sender_connection(decline)
+    await handler._pending_responses.put({"response": {"metadata": {"s2s_tool_followup_call_ids": '["c1"]'}}})
+
+    await _run_sender(handler)
+
+    handler.connection.response.create.assert_awaited_once()
+    event_id = handler.connection.response.create.await_args.kwargs["event_id"]
+    assert event_id.startswith("rc_")
+    assert handler._explicit_response_pending is False
+
+
+@pytest.mark.asyncio
+async def test_queued_tool_followup_is_dropped_once_the_user_takes_a_turn() -> None:
+    """The reply to the user's turn answers the tool outputs; the follow-up waiting behind it would speak twice."""
+    handler = _plain_handler()
+    handler.connection = _sender_connection(None)
+    handler._response_done_event.clear()  # the reply to the user is still streaming
+    await handler._pending_responses.put({"response": {"metadata": {"s2s_tool_followup_call_ids": '["c1"]'}}})
+
+    task = asyncio.create_task(handler._response_sender_loop())
+    await asyncio.sleep(0.02)
+    handler._user_turns += 1
+    handler._response_done_event.set()
+    await asyncio.sleep(0.02)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    handler.connection.response.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_user_turn_drains_queued_tool_followups_but_keeps_the_greeting(monkeypatch: Any) -> None:
+    """A completed user transcript drops waiting tool follow-ups and resets the batch, nothing else."""
+    handler = _session_handler(
+        monkeypatch,
+        (_FakeEvent("conversation.item.input_audio_transcription.completed", transcript="hello", item_id="u1"),),
+    )
+
+    async def idle_sender() -> None:
+        return None
+
+    monkeypatch.setattr(handler, "_response_sender_loop", idle_sender)
+    greeting = {"response": {"metadata": {"greeting_item_id": "greet_x"}}}
+    await handler._pending_responses.put({"response": {"metadata": {"s2s_tool_followup_call_ids": '["c1"]'}}})
+    await handler._pending_responses.put(greeting)
+    handler._tool_batch_call_ids = {"c2"}
+    handler._tool_batch_silent = True
+
+    await handler._run_realtime_session()
+
+    assert handler._pending_responses.get_nowait() == greeting
+    assert handler._pending_responses.empty()
+    assert handler._user_turns == 1
+    assert handler._tool_batch_call_ids == set() and handler._tool_batch_silent is False
+
+
+@pytest.mark.asyncio
+async def test_empty_requests_coalesce_without_swallowing_others() -> None:
+    """Duplicate empty requests collapse into one; a different request queued behind them is still sent."""
+    handler = _plain_handler()
+    handler.connection = _sender_connection(lambda **_kw: handler._response_started_or_rejected_event.set())
+    followup = {"response": {"metadata": {"s2s_tool_followup_call_ids": '["c1"]'}}}
+    for queued in ({}, {}, followup, {}):
+        await handler._pending_responses.put(queued)
+
+    await _run_sender(handler, settle=0.1)
+
+    sent = [c.kwargs.get("response") for c in handler.connection.response.create.await_args_list]
+    assert sent == [None, followup["response"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code", ["tool_followup_already_answered", "tool_followup_user_turn_open", "function_call_output_pending"]
+)
+async def test_run_session_declined_tool_followup_is_internal(monkeypatch: Any, code: str) -> None:
+    """speech-to-speech declining a follow-up it no longer needs is dropped quietly."""
+    handler = _session_handler(
+        monkeypatch,
+        (_FakeEvent("error", error=SimpleNamespace(message="x", code=code, event_id="rc_1")),),
+    )
+
+    await handler._run_realtime_session()
+
+    assert handler._last_response_dropped is True
+    assert handler._last_response_rejected is False
+    assert handler._response_started_or_rejected_event.is_set()
+    assert _messages(_drain(handler)) == []
+
+
+@pytest.mark.asyncio
+async def test_run_session_missing_greeting_prompt_is_internal(monkeypatch: Any) -> None:
+    """Deleting a greeting prompt that is already gone is not an error worth showing."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent(
+                "error",
+                error=SimpleNamespace(
+                    message="No conversation item with id 'greet_abc' found.",
+                    code="conversation_item_not_found",
+                    event_id="del_greet_abc",
+                ),
+            ),
+        ),
+    )
+
+    await handler._run_realtime_session()
+
+    assert _messages(_drain(handler)) == []
+    assert not handler._response_started_or_rejected_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_run_session_other_missing_item_is_still_surfaced(monkeypatch: Any) -> None:
+    """Only the greeting prompt's deletion is quiet; other missing items still show, without waking the sender."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent(
+                "error",
+                error=SimpleNamespace(
+                    message="No conversation item with id 'item_1' found.",
+                    code="conversation_item_not_found",
+                    event_id="evt_9",
+                ),
+            ),
+        ),
+    )
+
+    await handler._run_realtime_session()
+
+    assert {"role": "assistant", "content": "[error] No conversation item with id 'item_1' found."} in _messages(
+        _drain(handler)
+    )
+    assert not handler._response_started_or_rejected_event.is_set()
 
 
 @pytest.mark.asyncio

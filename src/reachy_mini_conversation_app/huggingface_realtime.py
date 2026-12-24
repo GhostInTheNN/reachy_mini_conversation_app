@@ -90,6 +90,38 @@ _GESTURE_LOAD_POLL_S: Final[float] = 0.25
 _GESTURE_GAP_S: Final[float] = 0.15
 # Server-measured stage timings the speech-to-speech backend attaches to response.done.
 _TURN_LATENCY_METADATA_KEY: Final[str] = "speech_to_speech.turn_latency"
+# speech-to-speech's tool follow-up protocol: a response.create naming the call ids whose
+# outputs it answers (a JSON list, at most 512 characters). The server rejects it with one
+# of the codes below when it is no longer needed: a completed response already used those
+# outputs, the user's turn is still open (its reply will use them), or another call of the
+# batch still has no output. None of these is retried or shown.
+_TOOL_FOLLOWUP_METADATA_KEY: Final[str] = "s2s_tool_followup_call_ids"
+_TOOL_FOLLOWUP_METADATA_MAX_LEN: Final[int] = 512
+_TOOL_FOLLOWUP_DROP_CODES: Final[frozenset[str]] = frozenset(
+    {"tool_followup_already_answered", "tool_followup_user_turn_open", "function_call_output_pending"}
+)
+# Client event ids, echoed in error.event_id, tell which request an error answers.
+_RESPONSE_CREATE_EVENT_PREFIX: Final[str] = "rc_"
+_GREETING_DELETE_EVENT_PREFIX: Final[str] = "del_greet_"
+# Marks the startup greeting's response (the server echoes response metadata) with its prompt's item id.
+_GREETING_METADATA_KEY: Final[str] = "greeting_item_id"
+
+
+def _tool_followup_metadata(call_ids: set[str]) -> str | None:
+    """Return the follow-up marker for as many of ``call_ids`` as fit its size limit, or None."""
+    marked: list[str] = []
+    for call_id in sorted(call_ids):
+        if len(json.dumps([*marked, call_id], separators=(",", ":"))) > _TOOL_FOLLOWUP_METADATA_MAX_LEN:
+            break
+        marked.append(call_id)
+    return json.dumps(marked, separators=(",", ":")) if marked else None
+
+
+def _is_tool_followup(kwargs: dict[str, Any]) -> bool:
+    """Whether queued response.create kwargs are a tool follow-up."""
+    response = kwargs.get("response")
+    metadata = response.get("metadata") if isinstance(response, dict) else None
+    return isinstance(metadata, dict) and _TOOL_FOLLOWUP_METADATA_KEY in metadata
 
 
 class InputTranscriptChunksByItem(BaseModel):
@@ -229,6 +261,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._response_done_event.set()
         self._response_started_or_rejected_event: asyncio.Event = asyncio.Event()
         self._last_response_rejected: bool = False
+        # The server declined the request for good (a tool follow-up it no longer needs).
+        self._last_response_dropped: bool = False
+        # Completed user turns; a tool follow-up queued before the latest one is stale.
+        self._user_turns = 0
         self._turn_user_done_at: float | None = None
         self._turn_response_created_at: float | None = None
         self._turn_first_audio_at: float | None = None
@@ -236,6 +272,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._greeting_item_id: str | None = None
         self._in_flight_tool_calls: set[str] = set()
         self._tool_batch_needs_response = False
+        # A result of the batch speaks through its own flow (an NFC tag write): no follow-up.
+        self._tool_batch_silent = False
+        # Call ids whose outputs the batch's follow-up answers.
+        self._tool_batch_call_ids: set[str] = set()
         self._local_vad: SileroVAD | None = None
         self._local_speech = False
         self._server_speech = False
@@ -1013,7 +1053,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._greeting_item_id = greeting_item_id
             self._startup_greeting_sent = True
             self._mark_activity("startup_greeting_prompt")
-            await self._safe_response_create()
+            # Tagged so the prompt is deleted on its own reply's response.done, not on
+            # that of a reply to the user who spoke first.
+            await self._safe_response_create(response={"metadata": {_GREETING_METADATA_KEY: greeting_item_id}})
             logger.info("Queued startup greeting prompt")
         except Exception as e:
             logger.warning("Failed to queue startup greeting prompt: %s", e)
@@ -1029,20 +1071,23 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         2. Sends response.create().
         3. Waits until the receiver observes response.created or a rejection.
         4. Waits for the response cycle to complete (response.done).
-        5. If the server rejected with active_response, retries from step 1.
+        5. If the server rejected with active_response, retries from step 1;
+           if it declined a tool follow-up it no longer needs, drops it.
+
+        A tool follow-up still waiting when the user finishes a turn is dropped:
+        the reply to that turn answers the tool outputs.
         """
         while self.connection:
             try:
                 kwargs = await self._pending_responses.get()
             except asyncio.CancelledError:
                 return
+            user_turns = self._user_turns
+            is_tool_followup = _is_tool_followup(kwargs)
 
-            # Parallel tool calls enqueue duplicate empty requests; coalesce to one.
-            while not kwargs and not self._pending_responses.empty():
-                try:
-                    self._pending_responses.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+            # Duplicate empty requests queued behind an empty one are coalesced into it.
+            if not kwargs:
+                self._drop_queued_responses(lambda queued: not queued)
 
             sent = False
             max_retries = 5
@@ -1059,12 +1104,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 if not self.connection:
                     break
+                if is_tool_followup and self._user_turns != user_turns:
+                    logger.debug("Dropping a tool follow-up the user's newer turn answers")
+                    break
 
                 self._last_response_rejected = False
+                self._last_response_dropped = False
                 self._explicit_response_pending = True
                 self._response_started_or_rejected_event.clear()
+                event_id = f"{_RESPONSE_CREATE_EVENT_PREFIX}{uuid.uuid4().hex[:16]}"
                 try:
-                    await self.connection.response.create(**kwargs)
+                    await self.connection.response.create(event_id=event_id, **kwargs)
                 except Exception as e:
                     logger.debug("_response_sender_loop: send failed: %s", e)
                     self._response_done_event.set()
@@ -1077,6 +1127,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     )
                 except asyncio.TimeoutError:
                     logger.debug("Timed out waiting for response.created or response rejection")
+
+                if self._last_response_dropped:
+                    self._explicit_response_pending = False
+                    break
 
                 # Check if the receiver loop observed an asynchronous rejection.
                 if self._last_response_rejected:
@@ -1099,6 +1153,19 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     break
 
                 sent = True
+
+    def _drop_queued_responses(self, should_drop: Callable[[dict[str, Any]], bool]) -> None:
+        """Remove the queued response.create requests matching ``should_drop``, keeping the others in order."""
+        kept: list[dict[str, Any]] = []
+        while not self._pending_responses.empty():
+            try:
+                queued = self._pending_responses.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not should_drop(queued):
+                kept.append(queued)
+        for queued in kept:
+            self._pending_responses.put_nowait(queued)
 
     async def _handle_tool_result(self, completed_tool: ToolNotification) -> None:
         """Process the result of a tool call."""
@@ -1166,11 +1233,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     # previous_item_id: speech-to-speech starts the follow-up as soon as the
                     # output arrives, and a picture sent after it would cancel that follow-up
                     # and start a second one (a wasted agent run).
-                    image_item_id = (
-                        await self._send_camera_image(tool_result)
-                        if completed_tool.tool_name == "camera" and isinstance(tool_result, dict)
-                        else None
-                    )
+                    image_item_id: str | None = None
+                    if completed_tool.tool_name == "camera" and isinstance(tool_result, dict):
+                        try:
+                            image_item_id = await self._send_camera_image(tool_result)
+                        except ConnectionClosedError:
+                            raise
+                        except Exception as e:
+                            # The output still goes: a call left unanswered stalls the conversation.
+                            logger.warning(
+                                "Failed to send the camera image; sending the tool output without it: %s", e
+                            )
                     output_kwargs: dict[str, Any] = {}
                     if image_item_id is not None:
                         output_kwargs["previous_item_id"] = image_item_id
@@ -1183,6 +1256,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         **output_kwargs,
                     )
                     model_result_submitted = True
+                    self._tool_batch_call_ids.add(completed_tool.id)
 
             await self.output_queue.put(
                 AdditionalOutputs(
@@ -1208,36 +1282,63 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
             # While the tag is being written the flow speaks from inject_nfc_write_result,
             # so suppress the generic spoken follow-up for that result.
-            nfc_silent = (
+            # The whole batch stays silent: no follow-up for a motion tool called alongside.
+            if (
                 completed_tool.tool_name == ACCESSORY_PERSONALITY_TOOL_NAME
                 and isinstance(tool_result, dict)
                 and tool_result.get("status") == "writing"
-            )
+            ):
+                self._tool_batch_silent = True
             # Always ask for the follow-up, even for tools that need no spoken reply
             # (needs_response=False: dance, move_head, emotions...). speech-to-speech
             # prepares the follow-up after every tool output and releases it only on
             # response.create; without one it holds the reply (and any next tool call,
             # e.g. the camera after a head turn) until the user speaks, then drops it.
-            if model_result_submitted and not nfc_silent:
+            if model_result_submitted:
                 self._tool_batch_needs_response = True
 
             # Parallel tool calls in one turn: respond once every result is in, not per tool.
-            if self._tool_batch_needs_response and not self._in_flight_tool_calls:
-                self._tool_batch_needs_response = False
-                await self._safe_response_create()
+            # Nothing may speak after go_to_sleep's goodbye.
+            if not self._in_flight_tool_calls:
+                needs_response = (
+                    self._tool_batch_needs_response and not self._tool_batch_silent and not self._finishing_speech
+                )
+                call_ids = self._tool_batch_call_ids
+                self._reset_tool_batch()
+                if needs_response:
+                    # The call ids let the server tell a follow-up it no longer needs
+                    # (already answered by a reply to the user) from one it does.
+                    marker = _tool_followup_metadata(call_ids)
+                    if marker is None:
+                        await self._safe_response_create()
+                    else:
+                        await self._safe_response_create(response={"metadata": {_TOOL_FOLLOWUP_METADATA_KEY: marker}})
 
         except ConnectionClosedError:
             logger.warning("Connection closed while sending tool result")
             self.connection = None
             self._response_done_event.set()
 
-    async def _delete_answered_greeting_prompt(self) -> None:
-        """Remove the startup greeting prompt from the conversation once a reply is done."""
-        item_id, self._greeting_item_id = self._greeting_item_id, None
-        if item_id is None or not self.connection:
+    def _reset_tool_batch(self) -> None:
+        """Forget the tool batch: its results are answered, or the user's turn answers them."""
+        self._tool_batch_needs_response = False
+        self._tool_batch_silent = False
+        self._tool_batch_call_ids = set()
+
+    async def _delete_answered_greeting_prompt(self, response: Any) -> None:
+        """Remove the startup greeting prompt from the conversation once its own reply is done."""
+        metadata = getattr(response, "metadata", None)
+        answered = metadata.get(_GREETING_METADATA_KEY) if isinstance(metadata, dict) else None
+        item_id = self._greeting_item_id
+        if item_id is None or answered != item_id:
+            return
+        self._greeting_item_id = None
+        if not self.connection:
             return
         try:
-            await self.connection.conversation.item.delete(item_id=item_id)
+            await self.connection.conversation.item.delete(
+                item_id=item_id, event_id=f"{_GREETING_DELETE_EVENT_PREFIX}{item_id.removeprefix('greet_')}"
+            )
             logger.debug("Deleted the answered startup greeting prompt")
         except Exception as e:
             logger.warning("Failed to delete the startup greeting prompt: %s", e)
@@ -1394,7 +1495,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._start_loading_gestures()
                         self._response_done_event.set()
                         self._response_started_or_rejected_event.set()
-                        await self._delete_answered_greeting_prompt()
+                        await self._delete_answered_greeting_prompt(event.response)
                         if self._nfc_transition and not self._nfc_speech_done_event.is_set():
                             self._nfc_speech_done_event.set()
                             logger.info("NFC transition: welcome speech done, switch can proceed")
@@ -1440,8 +1541,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._turn_user_done_at = time.perf_counter()
                         self._turn_response_created_at = None
                         self._turn_first_audio_at = None
+                        # The reply to this turn answers any tool outputs: no follow-up for them.
+                        self._user_turns += 1
                         self._in_flight_tool_calls.clear()
-                        self._tool_batch_needs_response = False
+                        self._reset_tool_batch()
+                        self._drop_queued_responses(_is_tool_followup)
 
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
@@ -1560,25 +1664,41 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         msg = getattr(err, "message", str(err) if err else "unknown error")
                         code = getattr(err, "code", "") or getattr(err, "type", "")
 
+                        # The id of the client event the error answers, when the server echoes it.
+                        client_event_id = getattr(err, "event_id", None)
+                        internal = True
                         if code == "conversation_already_has_active_response":
                             # response.create was rejected.  The sender worker
                             # is waiting on _response_done_event; when the active
                             # response finishes it will wake up and see this flag.
                             self._last_response_rejected = True
-                            self._response_started_or_rejected_event.set()
                             logger.debug("response.create rejected; worker will retry after active response finishes")
+                        elif code in _TOOL_FOLLOWUP_DROP_CODES:
+                            self._last_response_dropped = True
+                            logger.debug("Tool follow-up not needed (%s); dropped", code)
+                        elif code == "conversation_item_not_found" and (
+                            (
+                                isinstance(client_event_id, str)
+                                and client_event_id.startswith(_GREETING_DELETE_EVENT_PREFIX)
+                            )
+                            or "'greet_" in str(msg)
+                        ):
+                            logger.debug("Startup greeting prompt was already gone")
+                        elif code == "input_audio_buffer_commit_empty":
+                            self._set_listening(server=False)
+                            logger.error("Realtime error [%s]: %s (raw=%s)", code, msg, err)
                         else:
-                            self._response_started_or_rejected_event.set()
+                            internal = False
                             logger.error("Realtime error [%s]: %s (raw=%s)", code, msg, err)
 
-                        if code == "input_audio_buffer_commit_empty":
-                            self._set_listening(server=False)
+                        # Wake the sender worker only for errors that may answer its response.create.
+                        if not isinstance(client_event_id, str) or client_event_id.startswith(
+                            _RESPONSE_CREATE_EVENT_PREFIX
+                        ):
+                            self._response_started_or_rejected_event.set()
 
                         # Only show user-facing errors, not internal state errors.
-                        if code not in (
-                            "input_audio_buffer_commit_empty",
-                            "conversation_already_has_active_response",
-                        ):
+                        if not internal:
                             await self.output_queue.put(
                                 AdditionalOutputs({"role": "assistant", "content": f"[error] {msg}"})
                             )
