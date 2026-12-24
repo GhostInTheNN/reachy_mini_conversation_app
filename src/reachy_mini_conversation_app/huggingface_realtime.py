@@ -109,6 +109,12 @@ _RESPONSE_CREATE_ERROR_CODES: Final[frozenset[str]] = _TOOL_FOLLOWUP_DROP_CODES 
 }
 # Requests held until a tool batch is complete; past this many the oldest is dropped.
 _MAX_DEFERRED_CREATES: Final[int] = 8
+# A parked follow-up whose turn neither ends nor hears speech for this long (speech-to-speech
+# can leave a discarded segment's turn open) gets one plain response.create: unmarked, it is
+# not held for the turn and takes over the reply the server prepared after the tool outputs.
+_PARKED_FOLLOWUP_SAFETY_NET_S: Final[float] = 5.0
+# Marks the NFC welcome line, the one request that may still speak during the NFC transition.
+_NFC_WELCOME_METADATA_KEY: Final[str] = "nfc_welcome"
 # Client event ids, echoed in error.event_id, tell which request an error answers.
 _RESPONSE_CREATE_EVENT_PREFIX: Final[str] = "rc_"
 _GREETING_DELETE_EVENT_PREFIX: Final[str] = "del_greet_"
@@ -145,6 +151,11 @@ def _followup_call_ids(kwargs: dict[str, Any]) -> set[str]:
     except (TypeError, ValueError):
         return set()
     return {c for c in call_ids if isinstance(c, str)} if isinstance(call_ids, list) else set()
+
+
+def _is_nfc_welcome(kwargs: dict[str, Any]) -> bool:
+    """Whether queued response.create kwargs are the NFC welcome line."""
+    return _NFC_WELCOME_METADATA_KEY in _create_metadata(kwargs)
 
 
 def _greeting_item_of(kwargs: dict[str, Any]) -> str | None:
@@ -302,8 +313,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # ends with input_audio_buffer.committed, so the turn's end sends it again.
         self._parked_followup: dict[str, Any] | None = None
         self._parked_followup_turns = 0
+        self._parked_followup_safety_net: asyncio.Task[None] | None = None
         # User turns that ended (committed, or transcribed to nothing).
         self._turn_settles = 0
+        # Bumped whenever held requests are forgotten; a request taken before then is not sent.
+        self._held_requests_epoch = 0
         # Requests declined because a tool batch had no output yet; sent once it is complete.
         self._deferred_creates: list[dict[str, Any]] = []
         # Completed user turns; a tool follow-up queued before the latest one is stale.
@@ -836,7 +850,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 await self.connection.response.cancel()
             except Exception:
                 pass
-        self._forget_held_requests()
+        await self._forget_held_requests()
 
     async def stop_current_speech(self) -> None:
         """Cancel any in-flight LLM response and wait for buffered audio to finish playing."""
@@ -887,7 +901,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._nfc_speech_samples = 0
         await self._inject_system_event(
             "[System event: The new personality is now linked to this object. "
-            "Say this new personality it's eager to express itself in one sentence.]"
+            "Say this new personality it's eager to express itself in one sentence.]",
+            response={"metadata": {_NFC_WELCOME_METADATA_KEY: "1"}},
         )
         self._nfc_transition = True
         logger.info("inject_nfc_write_result: NFC transition started — dialogue paused until personality switch")
@@ -1124,6 +1139,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except asyncio.CancelledError:
                 return
             user_turns = self._user_turns
+            held_requests_epoch = self._held_requests_epoch
             is_tool_followup = _is_tool_followup(kwargs)
             greeting_item_id = _greeting_item_of(kwargs)
 
@@ -1151,6 +1167,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 if is_tool_followup and self._user_turns != user_turns:
                     logger.debug("Dropping a tool follow-up the user's newer turn answers")
                     settled = True
+                    break
+                # Cancelled while it waited here (the queue it came from was emptied), or the
+                # NFC transition began: only the welcome line may speak now.
+                if self._held_requests_epoch != held_requests_epoch or (
+                    self._nfc_transition and not _is_nfc_welcome(kwargs)
+                ):
+                    logger.debug("Dropping a response.create cancelled while it waited")
                     break
 
                 self._last_response_rejected = False
@@ -1239,7 +1262,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     ) -> bool:
         """Deal with a response.create the server declined; return False if it is given up."""
         code, message = declined
-        if self._nfc_transition:
+        if self._nfc_transition and not _is_nfc_welcome(kwargs):
             logger.debug("Declined response.create dropped during the NFC transition")
             return False
         if is_tool_followup:
@@ -1280,7 +1303,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def _requeue_response(self, kwargs: dict[str, Any]) -> None:
         """Queue a held request again, unless it may no longer speak."""
-        if self._nfc_transition or self._finishing_speech or self.connection is None:
+        if (self._nfc_transition and not _is_nfc_welcome(kwargs)) or self._finishing_speech or self.connection is None:
             logger.debug("Dropping a held response.create")
             await self._delete_greeting_prompt(_greeting_item_of(kwargs))
             return
@@ -1296,22 +1319,48 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 kwargs = {"response": {"metadata": {_TOOL_FOLLOWUP_METADATA_KEY: marker}}}
         self._parked_followup = kwargs
         self._parked_followup_turns = user_turns
+        if self._parked_followup_safety_net is None:
+            self._parked_followup_safety_net = asyncio.create_task(self._parked_followup_safety_net_after())
+
+    async def _parked_followup_safety_net_after(self) -> None:
+        """Send one plain request if the parked follow-up's turn never ends."""
+        await asyncio.sleep(_PARKED_FOLLOWUP_SAFETY_NET_S)
+        self._parked_followup_safety_net = None
+        if self._parked_followup is not None:
+            logger.debug("User turn never ended; asking for the tool follow-up without a marker")
+            await self._requeue_response({})
+
+    def _cancel_parked_followup_safety_net(self) -> None:
+        """Stop the parked follow-up's safety net."""
+        if self._parked_followup_safety_net is not None:
+            self._parked_followup_safety_net.cancel()
+            self._parked_followup_safety_net = None
 
     async def _resume_parked_followup(self) -> None:
         """Queue the parked follow-up again, unless a user turn with words has answered it since."""
-        kwargs, self._parked_followup = self._parked_followup, None
+        kwargs = self._parked_followup
+        self._drop_parked_followup()
         if kwargs is not None and self._parked_followup_turns == self._user_turns:
             await self._requeue_response(kwargs)
 
     def _drop_parked_followup(self) -> None:
-        """Forget the parked follow-up."""
+        """Forget the parked follow-up and its safety net."""
         self._parked_followup = None
+        self._cancel_parked_followup_safety_net()
 
-    def _forget_held_requests(self) -> None:
-        """Drop every queued, parked and deferred response.create: they belong to a session that is over."""
-        self._drop_queued_responses(lambda _queued: True)
+    async def _forget_held_requests(self) -> None:
+        """Drop every queued, parked, deferred and waiting response.create (cancelled, or of a session that is over)."""
+        self._held_requests_epoch += 1
+        dropped, self._deferred_creates = self._deferred_creates, []
+        while not self._pending_responses.empty():
+            try:
+                dropped.append(self._pending_responses.get_nowait())
+            except asyncio.QueueEmpty:
+                break
         self._drop_parked_followup()
-        self._deferred_creates.clear()
+        for kwargs in dropped:
+            # A greeting prompt that will get no reply must not stay in the conversation.
+            await self._delete_greeting_prompt(_greeting_item_of(kwargs))
 
     def _drop_queued_responses(self, should_drop: Callable[[dict[str, Any]], bool]) -> None:
         """Remove the queued response.create requests matching ``should_drop``, keeping the others in order."""
@@ -1595,7 +1644,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._greeting_item_id = None  # an old session's item doesn't exist here
             self._greeting_create_event_id = None
             self._pending_create_event_id = None
-            self._forget_held_requests()  # before this session's greeting is queued
+            await self._forget_held_requests()  # before this session's greeting is queued
+            self._in_flight_tool_calls.clear()
+            self._reset_tool_batch()
             self._active_response_id = None
             self._audio_response_id = None
             self._discarded_response_ids.clear()
@@ -1618,6 +1669,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     logger.debug("Realtime event: %s", event.type)
                     if event.type == "input_audio_buffer.speech_started":
                         self._mark_activity("user_speech_started")
+                        self._cancel_parked_followup_safety_net()
                         self._turn_user_done_at = None
                         self._turn_response_created_at = None
                         self._turn_first_audio_at = None
@@ -1906,7 +1958,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             )
             finally:
                 self.connection = None
-                self._forget_held_requests()
+                await self._forget_held_requests()
                 self._reset_listening()
                 self._active_response_id = None
                 self._audio_response_id = None
@@ -2006,7 +2058,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._local_vad = None
         # Unblock the response sender worker so it can exit
         self._response_done_event.set()
-        self._forget_held_requests()
+        await self._forget_held_requests()
 
         # Stop background tool manager tasks (listener + cleanup)
         await self.tool_manager.shutdown()

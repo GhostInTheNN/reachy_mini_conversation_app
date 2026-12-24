@@ -1764,13 +1764,148 @@ async def test_no_held_request_speaks_during_an_nfc_transition_or_after_the_good
     assert handler._pending_responses.empty() and handler._deferred_creates == []
 
 
-def test_two_follow_ups_waiting_on_one_turn_are_merged() -> None:
+@pytest.mark.asyncio
+async def test_two_follow_ups_waiting_on_one_turn_are_merged() -> None:
     """A second batch declined during the same open turn keeps the first batch's call ids."""
     handler = _plain_handler()
     handler._park_tool_followup({"response": {"metadata": {"s2s_tool_followup_call_ids": '["a"]'}}}, 0)
     handler._park_tool_followup({"response": {"metadata": {"s2s_tool_followup_call_ids": '["b"]'}}}, 0)
 
     assert handler._parked_followup == {"response": {"metadata": {"s2s_tool_followup_call_ids": '["a","b"]'}}}
+    handler._drop_parked_followup()
+
+
+@pytest.mark.asyncio
+async def test_nfc_welcome_waits_for_a_running_tool_and_still_speaks(monkeypatch: Any) -> None:
+    """The welcome line declined while a tool runs is held through the transition and sent after the output."""
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        if n == 1:
+            return [_error("function_call_output_pending", kwargs["event_id"])]
+        return _echo_reply(n, kwargs)
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    handler._in_flight_tool_calls = {"c1"}
+    await handler.inject_nfc_write_result(True)
+    await _until(lambda: len(handler._deferred_creates) == 1)
+    assert handler._nfc_transition
+
+    await handler._handle_tool_result(_tool_done("c1"))
+    await _until(lambda: len(conn.created) == 2)
+    await _until(lambda: handler._nfc_speech_done_event.is_set())
+    await _end_session(conn, task)
+    if handler._nfc_watchdog_task is not None:
+        handler._nfc_watchdog_task.cancel()
+
+    assert all(c["response"] == {"metadata": {"nfc_welcome": "1"}} for c in conn.created)
+
+
+@pytest.mark.asyncio
+async def test_parked_followup_gets_one_plain_request_if_its_turn_never_ends(monkeypatch: Any) -> None:
+    """A discarded segment can leave the turn open for good: one unmarked request takes the reply over."""
+    monkeypatch.setattr(hf_mod, "_PARKED_FOLLOWUP_SAFETY_NET_S", 0.05)
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        if n == 1:
+            return [_error("tool_followup_user_turn_open", kwargs["event_id"])]
+        return _reply(f"r{n}")
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    await handler._pending_responses.put(dict(_FOLLOWUP))
+    await _until(lambda: len(conn.created) == 2)
+    await asyncio.sleep(0.2)
+    await _end_session(conn, task)
+
+    assert len(conn.created) == 2  # once per park
+    assert set(conn.created[1]) == {"event_id"}  # no marker, no other parameter
+
+
+@pytest.mark.asyncio
+async def test_parked_followup_safety_net_stands_down_when_the_user_speaks(monkeypatch: Any) -> None:
+    """Speech means the turn is live: its end, not the safety net, sends the follow-up."""
+    monkeypatch.setattr(hf_mod, "_PARKED_FOLLOWUP_SAFETY_NET_S", 0.05)
+
+    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+        return [_error("tool_followup_user_turn_open", kwargs["event_id"])]
+
+    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    await handler._pending_responses.put(dict(_FOLLOWUP))
+    await _until(lambda: handler._parked_followup is not None)
+    conn.push(_FakeEvent("input_audio_buffer.speech_started"))
+    await asyncio.sleep(0.2)
+    await _end_session(conn, task)
+
+    assert len(conn.created) == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_tool_call_of_a_lost_session_does_not_block_the_next_batch(monkeypatch: Any) -> None:
+    """A call left in flight when the link dropped must not hold back the new session's follow-up."""
+    handler = _session_handler(monkeypatch, ())
+    handler._in_flight_tool_calls = {"old"}
+    handler._tool_batch_silent = True
+    conn = _ScriptedConn(_echo_reply)
+    task = await _open_session(handler, conn)
+
+    handler._in_flight_tool_calls.add("c1")
+    await handler._handle_tool_result(_tool_done("c1"))
+    await _until(lambda: len(conn.created) == 1)
+    await _end_session(conn, task)
+
+    assert _is_followup(conn.created[0])
+
+
+@pytest.mark.asyncio
+async def test_cancel_drops_the_request_the_sender_already_holds(monkeypatch: Any) -> None:
+    """A request taken from the queue but not yet sent is cancelled with the queue; a greeting's prompt goes too."""
+    handler, conn, task = await _scripted_session(monkeypatch, _echo_reply)
+    handler._greeting_item_id = "greet_abc"
+    handler._response_done_event.clear()  # a reply is still playing: the sender holds the request
+    await handler._pending_responses.put({"response": {"metadata": {"greeting_item_id": "greet_abc"}}})
+    await _until(lambda: handler._pending_responses.empty())
+
+    await handler._cancel_responses()
+    handler._response_done_event.set()
+    await asyncio.sleep(0.05)
+    await _end_session(conn, task)
+
+    assert conn.created == []
+    conn.conversation.item.delete.assert_awaited_once_with(item_id="greet_abc", event_id="del_greet_abc")
+
+
+@pytest.mark.asyncio
+async def test_only_the_nfc_welcome_is_sent_once_the_transition_begins(monkeypatch: Any) -> None:
+    """A request the sender held before the transition stays silent; the welcome line goes."""
+    handler, conn, task = await _scripted_session(monkeypatch, _echo_reply)
+    handler._response_done_event.clear()
+    await handler._pending_responses.put({})
+    await handler._pending_responses.put({"response": {"metadata": {"nfc_welcome": "1"}}})
+    await _until(lambda: handler._pending_responses.qsize() == 1)
+
+    handler._nfc_transition = True
+    handler._response_done_event.set()
+    await _until(lambda: len(conn.created) == 1)
+    await asyncio.sleep(0.05)
+    await _end_session(conn, task)
+
+    assert [c["response"] for c in conn.created] == [{"metadata": {"nfc_welcome": "1"}}]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_mid_session_deletes_a_dropped_greetings_prompt() -> None:
+    """A queued greeting request dropped by a cancel takes its prompt with it."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler.connection.conversation.item.delete = AsyncMock()
+    handler.connection.response = SimpleNamespace(cancel=AsyncMock())
+    handler._greeting_item_id = "greet_abc"
+    await handler._pending_responses.put({})
+    await handler._pending_responses.put({"response": {"metadata": {"greeting_item_id": "greet_abc"}}})
+
+    await handler._cancel_responses()
+
+    assert handler._pending_responses.empty()
+    handler.connection.conversation.item.delete.assert_awaited_once_with(item_id="greet_abc", event_id="del_greet_abc")
 
 
 @pytest.mark.asyncio
