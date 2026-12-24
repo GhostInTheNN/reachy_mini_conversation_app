@@ -1231,6 +1231,80 @@ async def test_handle_tool_result_missing_result_reports_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_handle_tool_result_without_spoken_reply_still_prompts_response() -> None:
+    """A tool that needs no spoken reply still asks for the follow-up.
+
+    speech-to-speech holds the follow-up it prepares after a tool output until a
+    response.create arrives; without one the reply (and any next tool call) hangs.
+    """
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    note = ToolNotification(
+        id="c1", tool_name="dance", is_idle_tool_call=False, status=ToolState.COMPLETED, result={"status": "queued"}
+    )
+
+    await handler._handle_tool_result(note)
+
+    assert not handler._pending_responses.empty()
+
+
+@pytest.mark.asyncio
+async def test_camera_image_is_sent_before_the_tool_output_and_linked_to_it() -> None:
+    """The picture precedes the function output, which names it as previous_item_id."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    note = ToolNotification(
+        id="c1",
+        tool_name="camera",
+        is_idle_tool_call=False,
+        status=ToolState.COMPLETED,
+        result={"b64_im": "QUJD", "image_width": 2, "image_height": 1},
+    )
+
+    await handler._handle_tool_result(note)
+
+    calls = handler.connection.conversation.item.create.await_args_list
+    assert [c.kwargs["item"]["type"] for c in calls] == ["message", "function_call_output"]
+    image_item, output_call = calls[0].kwargs["item"], calls[1]
+    assert image_item["content"][0]["image_url"] == "data:image/jpeg;base64,QUJD"
+    assert output_call.kwargs["previous_item_id"] == image_item["id"]
+    assert "b64_im" not in output_call.kwargs["item"]["output"]
+
+
+@pytest.mark.asyncio
+async def test_non_camera_tool_output_has_no_previous_item_id() -> None:
+    """Only a camera picture links the output to an earlier item."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    note = ToolNotification(
+        id="c1", tool_name="dance", is_idle_tool_call=False, status=ToolState.COMPLETED, result={"ok": 1}
+    )
+
+    await handler._handle_tool_result(note)
+
+    (call,) = handler.connection.conversation.item.create.await_args_list
+    assert "previous_item_id" not in call.kwargs
+
+
+@pytest.mark.asyncio
+async def test_greeting_prompt_is_deleted_once_answered() -> None:
+    """The startup greeting prompt leaves the conversation after its reply, once."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler.connection.conversation.item.delete = AsyncMock()
+
+    await handler._send_startup_greeting_prompt()
+    (call,) = handler.connection.conversation.item.create.await_args_list
+    item_id = call.kwargs["item"]["id"]
+    assert item_id.startswith("greet_") and len(item_id) <= 32
+
+    await handler._delete_answered_greeting_prompt()
+    await handler._delete_answered_greeting_prompt()
+
+    handler.connection.conversation.item.delete.assert_awaited_once_with(item_id=item_id)
+
+
+@pytest.mark.asyncio
 async def test_wait_for_response_done_returns_true_when_set() -> None:
     """The tool-result gate passes immediately when no response is active."""
     handler = _plain_handler()

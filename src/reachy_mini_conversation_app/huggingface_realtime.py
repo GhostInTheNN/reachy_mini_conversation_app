@@ -233,6 +233,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_response_created_at: float | None = None
         self._turn_first_audio_at: float | None = None
         self._startup_greeting_sent = False
+        self._greeting_item_id: str | None = None
         self._in_flight_tool_calls: set[str] = set()
         self._tool_batch_needs_response = False
         self._local_vad: SileroVAD | None = None
@@ -664,6 +665,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # swap — an accessory placed on the reader — reuses this handler, whose
         # gate is still closed from the session before.
         self._startup_greeting_sent = False
+        self._greeting_item_id = None
 
         if self.connection is not None:
             try:
@@ -991,8 +993,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
 
         try:
+            # Sent as a user message (the only way to prompt a reply without overriding
+            # the session's instructions), then deleted once answered: left in, it reads
+            # as the user's first request ("What did I ask you first?").
+            greeting_item_id = f"greet_{uuid.uuid4().hex[:24]}"
             await self.connection.conversation.item.create(
                 item={
+                    "id": greeting_item_id,
                     "type": "message",
                     "role": "user",
                     "content": [
@@ -1003,6 +1010,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     ],
                 },
             )
+            self._greeting_item_id = greeting_item_id
             self._startup_greeting_sent = True
             self._mark_activity("startup_greeting_prompt")
             await self._safe_response_create()
@@ -1154,12 +1162,25 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     )
                     return
                 else:
+                    # The camera's picture goes in before the tool output, linked to it by
+                    # previous_item_id: speech-to-speech starts the follow-up as soon as the
+                    # output arrives, and a picture sent after it would cancel that follow-up
+                    # and start a second one (a wasted agent run).
+                    image_item_id = (
+                        await self._send_camera_image(tool_result)
+                        if completed_tool.tool_name == "camera" and isinstance(tool_result, dict)
+                        else None
+                    )
+                    output_kwargs: dict[str, Any] = {}
+                    if image_item_id is not None:
+                        output_kwargs["previous_item_id"] = image_item_id
                     await self.connection.conversation.item.create(
                         item={
                             "type": "function_call_output",
                             "call_id": completed_tool.id,
                             "output": json.dumps(tool_result_for_model),
                         },
+                        **output_kwargs,
                     )
                     model_result_submitted = True
 
@@ -1171,41 +1192,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     },
                 ),
             )
-
-            if model_result_submitted and completed_tool.tool_name == "camera" and "b64_im" in tool_result:
-                # use raw base64, don't json.dumps (which adds quotes)
-                b64_im = tool_result["b64_im"]
-                if not isinstance(b64_im, str):
-                    logger.warning("Unexpected type for b64_im: %s", type(b64_im))
-                    b64_im = str(b64_im)
-                image_width = tool_result.get("image_width")
-                image_height = tool_result.get("image_height")
-                jpeg_bytes_value = tool_result.get("jpeg_bytes")
-                jpeg_bytes = jpeg_bytes_value if isinstance(jpeg_bytes_value, int) else (len(b64_im) * 3) // 4
-                await self.connection.conversation.item.create(
-                    item={
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_image",
-                                "image_url": f"data:image/jpeg;base64,{b64_im}",
-                            },
-                        ],
-                    },
-                )
-                if isinstance(image_width, int) and isinstance(image_height, int):
-                    logger.info(
-                        "Added camera image to conversation frame=%sx%s jpeg_bytes=%s",
-                        image_width,
-                        image_height,
-                        jpeg_bytes,
-                    )
-                else:
-                    logger.info(
-                        "Added camera image to conversation jpeg_bytes=%s",
-                        jpeg_bytes,
-                    )
 
             if isinstance(completed_tool.id, str):
                 self._in_flight_tool_calls.discard(completed_tool.id)
@@ -1227,13 +1213,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 and isinstance(tool_result, dict)
                 and tool_result.get("status") == "writing"
             )
-            tool = core_tools.get_tools().get(completed_tool.tool_name)
-            # Always surface errors, skip the spoken follow-up for tools that opt out.
-            if (
-                model_result_submitted
-                and not nfc_silent
-                and (completed_tool.error is not None or tool is None or tool.needs_response)
-            ):
+            # Always ask for the follow-up, even for tools that need no spoken reply
+            # (needs_response=False: dance, move_head, emotions...). speech-to-speech
+            # prepares the follow-up after every tool output and releases it only on
+            # response.create; without one it holds the reply (and any next tool call,
+            # e.g. the camera after a head turn) until the user speaks, then drops it.
+            if model_result_submitted and not nfc_silent:
                 self._tool_batch_needs_response = True
 
             # Parallel tool calls in one turn: respond once every result is in, not per tool.
@@ -1245,6 +1230,55 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             logger.warning("Connection closed while sending tool result")
             self.connection = None
             self._response_done_event.set()
+
+    async def _delete_answered_greeting_prompt(self) -> None:
+        """Remove the startup greeting prompt from the conversation once a reply is done."""
+        item_id, self._greeting_item_id = self._greeting_item_id, None
+        if item_id is None or not self.connection:
+            return
+        try:
+            await self.connection.conversation.item.delete(item_id=item_id)
+            logger.debug("Deleted the answered startup greeting prompt")
+        except Exception as e:
+            logger.warning("Failed to delete the startup greeting prompt: %s", e)
+
+    async def _send_camera_image(self, tool_result: dict[str, Any]) -> str | None:
+        """Add the camera tool's picture to the conversation; return its item id, or None."""
+        if "b64_im" not in tool_result or not self.connection:
+            return None
+        # use raw base64, don't json.dumps (which adds quotes)
+        b64_im = tool_result["b64_im"]
+        if not isinstance(b64_im, str):
+            logger.warning("Unexpected type for b64_im: %s", type(b64_im))
+            b64_im = str(b64_im)
+        image_width = tool_result.get("image_width")
+        image_height = tool_result.get("image_height")
+        jpeg_bytes_value = tool_result.get("jpeg_bytes")
+        jpeg_bytes = jpeg_bytes_value if isinstance(jpeg_bytes_value, int) else (len(b64_im) * 3) // 4
+        item_id = f"img_{uuid.uuid4().hex[:24]}"
+        await self.connection.conversation.item.create(
+            item={
+                "id": item_id,
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:image/jpeg;base64,{b64_im}",
+                    },
+                ],
+            },
+        )
+        if isinstance(image_width, int) and isinstance(image_height, int):
+            logger.info(
+                "Added camera image to conversation frame=%sx%s jpeg_bytes=%s",
+                image_width,
+                image_height,
+                jpeg_bytes,
+            )
+        else:
+            logger.info("Added camera image to conversation jpeg_bytes=%s", jpeg_bytes)
+        return item_id
 
     async def _run_realtime_session(self) -> None:
         """Establish and manage a single realtime session."""
@@ -1281,6 +1315,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
             # Manage events received from the realtime server.
             self.connection = conn
+            self._greeting_item_id = None  # an old session's item doesn't exist here
             self._active_response_id = None
             self._audio_response_id = None
             self._discarded_response_ids.clear()
@@ -1359,6 +1394,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._start_loading_gestures()
                         self._response_done_event.set()
                         self._response_started_or_rejected_event.set()
+                        await self._delete_answered_greeting_prompt()
                         if self._nfc_transition and not self._nfc_speech_done_event.is_set():
                             self._nfc_speech_done_event.set()
                             logger.info("NFC transition: welcome speech done, switch can proceed")
