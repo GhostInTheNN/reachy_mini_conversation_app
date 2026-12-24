@@ -89,6 +89,9 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# How far back an unmute may start (conversation.mic preroll_ms), in seconds.
+MUTED_PREROLL_MAX_S = 2.0
 ResultT = TypeVar("ResultT")
 
 
@@ -164,6 +167,10 @@ class LocalStream:
         self._settings_initialized = False
         self._asyncio_loop = None
         self._mic_muted = False  # mic starts live; the UI toggles it via the settings API
+        # Audio heard while muted, kept briefly so an unmute can start a little in the past
+        # (a wakeword service unmutes after the wakeword, by when the request has begun).
+        self._muted_audio: deque[tuple[float, AudioFrame]] = deque()
+        self._preroll_from: float | None = None
         self._audio_warming_up = False
         self._backend_connection_state = "not_started"
         self._backend_error: str | None = None
@@ -737,10 +744,32 @@ class LocalStream:
 
         @rpc.method("conversation.mic")  # type: ignore[untyped-decorator]
         def _rpc_mic(params: dict[str, object]) -> dict[str, object]:
+            reply: dict[str, object] = {}
             if "muted" in params:
-                self._mic_muted = bool(params["muted"])
-                logger.info("Microphone %s via /rpc", "muted" if self._mic_muted else "unmuted")
-            return {"muted": self._mic_muted}
+                muted = bool(params["muted"])
+                preroll_ms = params.get("preroll_ms")
+                sent_ms = 0
+                if muted:
+                    self._preroll_from = None
+                elif (
+                    self._mic_muted
+                    and isinstance(preroll_ms, (int, float))
+                    and not isinstance(preroll_ms, bool)
+                    and preroll_ms > 0
+                ):
+                    sent_ms = int(min(preroll_ms, MUTED_PREROLL_MAX_S * 1000))
+                    # Set before unmuting, so the record loop never sees "unmuted" without it.
+                    self._preroll_from = time.monotonic() - sent_ms / 1000
+                self._mic_muted = muted
+                if "preroll_ms" in params:
+                    reply["preroll_ms"] = sent_ms  # its presence tells the caller this is supported
+                logger.info(
+                    "Microphone %s via /rpc%s",
+                    "muted" if muted else "unmuted",
+                    f" (from {sent_ms} ms back)" if sent_ms else "",
+                )
+            reply["muted"] = self._mic_muted
+            return reply
 
         @rpc.method("backend.config")  # type: ignore[untyped-decorator]
         def _rpc_backend_config(params: dict[str, object]) -> dict[str, object]:
@@ -1130,7 +1159,7 @@ class LocalStream:
         logger.debug(f"Audio recording started at {input_sample_rate} Hz")
 
         loop = asyncio.get_running_loop()
-        frames: asyncio.Queue[AudioFrame] = asyncio.Queue()
+        frames: asyncio.Queue[tuple[float, AudioFrame]] = asyncio.Queue()
         stop_reading = threading.Event()
 
         def read_microphone() -> None:
@@ -1139,19 +1168,31 @@ class LocalStream:
                 warming_up = self._audio_warming_up  # a read spanning the end of warmup still holds warmup audio
                 audio_frame = self._robot.media.get_audio_sample()
                 if audio_frame is not None and not warming_up:
-                    loop.call_soon_threadsafe(frames.put_nowait, (input_sample_rate, audio_frame))
+                    # Timestamped on capture: the pre-roll is measured against the mic, not the queue.
+                    captured_at = time.monotonic()
+                    loop.call_soon_threadsafe(frames.put_nowait, (captured_at, (input_sample_rate, audio_frame)))
 
         reader = threading.Thread(target=read_microphone, name="microphone-reader", daemon=True)
         reader.start()
         try:
             while not self._stop_event.is_set():
                 try:
-                    frame = await asyncio.wait_for(frames.get(), timeout=0.5)
+                    captured_at, frame = await asyncio.wait_for(frames.get(), timeout=0.5)
                 except asyncio.TimeoutError:
                     continue
-                if not self._mic_muted:
-                    await self.handler.receive(frame)
-                    self._emit_level("user", frame[1])
+                if self._mic_muted:
+                    self._muted_audio.append((captured_at, frame))
+                    while self._muted_audio and self._muted_audio[0][0] < captured_at - MUTED_PREROLL_MAX_S:
+                        self._muted_audio.popleft()
+                    continue
+                since, self._preroll_from = self._preroll_from, None
+                if since is not None:
+                    for buffered_at, buffered in self._muted_audio:
+                        if buffered_at >= since:
+                            await self.handler.receive(buffered)
+                self._muted_audio.clear()
+                await self.handler.receive(frame)
+                self._emit_level("user", frame[1])
         finally:
             stop_reading.set()
             await asyncio.to_thread(reader.join)

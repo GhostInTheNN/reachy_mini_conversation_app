@@ -1011,6 +1011,62 @@ async def test_record_loop_forwards_unmuted_frames() -> None:
     handler.receive.assert_awaited_once_with((16000, frame))
 
 
+def test_unmute_with_preroll_starts_in_the_past_and_says_so() -> None:
+    """conversation.mic preroll_ms backdates an unmute from muted, capped, and echoes what it used."""
+    app = FastAPI()
+    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
+    stream = LocalStream(MagicMock(), robot, settings_app=app)
+    stream._init_settings_ui_if_needed()
+
+    _rpc_call(app, "conversation.mic", {"muted": True})
+    before = time.monotonic()
+    assert _rpc_call(app, "conversation.mic", {"muted": False, "preroll_ms": 300})["result"] == {
+        "muted": False,
+        "preroll_ms": 300,
+    }
+    assert stream._preroll_from is not None and before - 0.3 <= stream._preroll_from <= time.monotonic() - 0.3
+
+    # Already live: nothing to send from the past.
+    stream._preroll_from = None
+    assert _rpc_call(app, "conversation.mic", {"muted": False, "preroll_ms": 300})["result"]["preroll_ms"] == 0
+    assert stream._preroll_from is None
+
+    _rpc_call(app, "conversation.mic", {"muted": True})
+    assert _rpc_call(app, "conversation.mic", {"muted": False, "preroll_ms": 60000})["result"]["preroll_ms"] == 2000
+    _rpc_call(app, "conversation.mic", {"muted": True})
+    assert stream._preroll_from is None  # a mute cancels it
+    assert _rpc_call(app, "conversation.mic", {"muted": False, "preroll_ms": True})["result"]["preroll_ms"] == 0
+
+
+@pytest.mark.asyncio
+async def test_record_loop_sends_the_preroll_then_live_audio() -> None:
+    """On an unmute with a pre-roll, buffered frames from that point on go first, in order."""
+    old, early, late, live = (np.full(4, n, dtype=np.int16) for n in range(4))
+    recorded = [live]
+    robot = _audio_robot(
+        get_input_audio_samplerate=MagicMock(return_value=16000),
+        get_audio_sample=lambda: recorded.pop() if recorded else None,
+    )
+    handler = MagicMock()
+    stream = LocalStream(handler, robot)
+    received: list[Any] = []
+
+    async def receive(frame: Any) -> None:
+        received.append(frame)
+        if frame[1] is live:
+            stream._stop_event.set()
+
+    handler.receive = AsyncMock(side_effect=receive)
+    now = time.monotonic()
+    stream._muted_audio.extend([(now - 3, (16000, old)), (now - 1, (16000, early)), (now - 0.5, (16000, late))])
+    stream._preroll_from = now - 1.2
+
+    await asyncio.wait_for(stream.record_loop(), timeout=2)
+
+    assert [f[1] for f in received] == [early, late, live]
+    assert not stream._muted_audio and stream._preroll_from is None
+
+
 @pytest.mark.asyncio
 async def test_record_loop_skips_frames_while_muted() -> None:
     """No frames are forwarded while the mic is muted."""
