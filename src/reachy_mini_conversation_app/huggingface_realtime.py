@@ -113,6 +113,13 @@ _MAX_DEFERRED_CREATES: Final[int] = 8
 # can leave a discarded segment's turn open) gets one plain response.create: unmarked, it is
 # not held for the turn and takes over the reply the server prepared after the tool outputs.
 _PARKED_FOLLOWUP_SAFETY_NET_S: Final[float] = 5.0
+# It is only sent once the microphone has been heard, with no voice, for that long; until then
+# it checks again this often. Without the local VAD, a frame this loud (int16 RMS, the level
+# speech-to-speech treats as quiet) counts as voice: a low bar, so noise delays it, never speech.
+_SAFETY_NET_RECHECK_S: Final[float] = 0.5
+_VOICE_RMS_THRESHOLD: Final[float] = 150.0
+# Client-only tag of that plain request: like a follow-up, a user turn with words answers it.
+_SAFETY_NET_METADATA_KEY: Final[str] = "tool_followup_safety_net"
 # Marks the NFC welcome line, the one request that may still speak during the NFC transition.
 _NFC_WELCOME_METADATA_KEY: Final[str] = "nfc_welcome"
 # Client event ids, echoed in error.event_id, tell which request an error answers.
@@ -151,6 +158,12 @@ def _followup_call_ids(kwargs: dict[str, Any]) -> set[str]:
     except (TypeError, ValueError):
         return set()
     return {c for c in call_ids if isinstance(c, str)} if isinstance(call_ids, list) else set()
+
+
+def _user_turn_answers(kwargs: dict[str, Any]) -> bool:
+    """Whether a user turn with words makes queued response.create kwargs unneeded."""
+    metadata = _create_metadata(kwargs)
+    return _TOOL_FOLLOWUP_METADATA_KEY in metadata or _SAFETY_NET_METADATA_KEY in metadata
 
 
 def _is_nfc_welcome(kwargs: dict[str, Any]) -> bool:
@@ -314,6 +327,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._parked_followup: dict[str, Any] | None = None
         self._parked_followup_turns = 0
         self._parked_followup_safety_net: asyncio.Task[None] | None = None
+        # When the microphone last delivered a frame, and last a frame with voice in it.
+        self._mic_frame_at: float | None = None
+        self._voice_at: float | None = None
         # User turns that ended (committed, or transcribed to nothing).
         self._turn_settles = 0
         # Bumped whenever held requests are forgotten; a request taken before then is not sent.
@@ -1141,6 +1157,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             user_turns = self._user_turns
             held_requests_epoch = self._held_requests_epoch
             is_tool_followup = _is_tool_followup(kwargs)
+            answered_by_user_turn = _user_turn_answers(kwargs)
             greeting_item_id = _greeting_item_of(kwargs)
 
             # Duplicate empty requests queued behind an empty one are coalesced into it.
@@ -1164,7 +1181,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 if not self.connection:
                     break
-                if is_tool_followup and self._user_turns != user_turns:
+                if answered_by_user_turn and self._user_turns != user_turns:
                     logger.debug("Dropping a tool follow-up the user's newer turn answers")
                     settled = True
                     break
@@ -1323,12 +1340,28 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._parked_followup_safety_net = asyncio.create_task(self._parked_followup_safety_net_after())
 
     async def _parked_followup_safety_net_after(self) -> None:
-        """Send one plain request if the parked follow-up's turn never ends."""
+        """Send one plain request if the parked follow-up's turn never ends and the user is silent.
+
+        A user still talking keeps the turn open as well, and the server takes an unmarked
+        request even then: it is only sent once the microphone has carried no voice for the
+        whole wait. With no microphone frames there is no telling, so it keeps waiting.
+        """
         await asyncio.sleep(_PARKED_FOLLOWUP_SAFETY_NET_S)
+        while self._parked_followup is not None and self._user_may_be_speaking():
+            await asyncio.sleep(_SAFETY_NET_RECHECK_S)
         self._parked_followup_safety_net = None
         if self._parked_followup is not None:
             logger.debug("User turn never ended; asking for the tool follow-up without a marker")
-            await self._requeue_response({})
+            await self._requeue_response({"response": {"metadata": {_SAFETY_NET_METADATA_KEY: "1"}}})
+
+    def _user_may_be_speaking(self) -> bool:
+        """Whether the microphone carried voice within the safety net's wait, or is not heard at all."""
+        now = time.monotonic()
+        if self._mic_frame_at is None or now - self._mic_frame_at > _SAFETY_NET_RECHECK_S * 2:
+            return True
+        if self._local_speech:
+            return True
+        return self._voice_at is not None and now - self._voice_at < _PARKED_FOLLOWUP_SAFETY_NET_S
 
     def _cancel_parked_followup_safety_net(self) -> None:
         """Stop the parked follow-up's safety net."""
@@ -1789,7 +1822,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._drop_parked_followup()
                         self._in_flight_tool_calls.clear()
                         self._reset_tool_batch()
-                        self._drop_queued_responses(_is_tool_followup)
+                        self._drop_queued_responses(_user_turn_answers)
 
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
@@ -2018,6 +2051,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except Exception as e:
                 logger.debug("Dropping audio frame: connection not ready (%s)", e)
 
+        self._mic_frame_at = time.monotonic()
+        if self._local_vad is None and audio_frame.size:
+            rms = float(np.sqrt(np.mean(np.square(audio_frame.astype(np.float32)))))
+            if rms >= _VOICE_RMS_THRESHOLD:
+                self._voice_at = self._mic_frame_at
+
         if self._local_vad is not None:
             if self._local_speech_timeout is not None:
                 self._local_speech_timeout.cancel()
@@ -2041,6 +2080,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self.paced_playback = False
                 local_speech = False
             self._set_listening(local=local_speech)
+            if local_speech:
+                self._voice_at = received_at
             if self.paced_playback and self._local_vad is not None and not self._playback_interrupted:
                 # Only duck: stopping waits for server VAD, so loud background speech cannot drop the turn.
                 self.playback_gain = 0.25 if detect_barge_in and self._local_vad.barge_in_candidate else 1.0

@@ -1800,24 +1800,88 @@ async def test_nfc_welcome_waits_for_a_running_tool_and_still_speaks(monkeypatch
     assert all(c["response"] == {"metadata": {"nfc_welcome": "1"}} for c in conn.created)
 
 
+_SAFETY_NET = {"response": {"metadata": {"tool_followup_safety_net": "1"}}}
+
+
+async def _feed_mic(handler: HuggingFaceRealtimeHandler, amplitude: int, seconds: float) -> None:
+    """Deliver microphone frames of a constant level, as the audio loop would."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        await handler.receive((16000, np.full(512, amplitude, dtype=np.int16)))
+        await asyncio.sleep(0.01)
+
+
+def _wait_for_the_turn(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
+    """Decline the first request as the user's turn being open; accept the rest."""
+    return [_error("tool_followup_user_turn_open", kwargs["event_id"])] if n == 1 else _reply(f"r{n}")
+
+
+@pytest.fixture
+def _quick_safety_net(monkeypatch: Any) -> None:
+    monkeypatch.setattr(hf_mod, "_PARKED_FOLLOWUP_SAFETY_NET_S", 0.1)
+    monkeypatch.setattr(hf_mod, "_SAFETY_NET_RECHECK_S", 0.02)
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_quick_safety_net")
 async def test_parked_followup_gets_one_plain_request_if_its_turn_never_ends(monkeypatch: Any) -> None:
     """A discarded segment can leave the turn open for good: one unmarked request takes the reply over."""
-    monkeypatch.setattr(hf_mod, "_PARKED_FOLLOWUP_SAFETY_NET_S", 0.05)
-
-    def on_create(n: int, kwargs: dict[str, Any]) -> list[_FakeEvent]:
-        if n == 1:
-            return [_error("tool_followup_user_turn_open", kwargs["event_id"])]
-        return _reply(f"r{n}")
-
-    handler, conn, task = await _scripted_session(monkeypatch, on_create)
+    handler, conn, task = await _scripted_session(monkeypatch, _wait_for_the_turn)
     await handler._pending_responses.put(dict(_FOLLOWUP))
-    await _until(lambda: len(conn.created) == 2)
-    await asyncio.sleep(0.2)
+    await _feed_mic(handler, 20, 0.5)  # a silent room
     await _end_session(conn, task)
 
     assert len(conn.created) == 2  # once per park
-    assert set(conn.created[1]) == {"event_id"}  # no marker, no other parameter
+    assert conn.created[1]["response"] == _SAFETY_NET["response"]  # no follow-up marker, no other parameter
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_quick_safety_net")
+async def test_parked_followup_safety_net_waits_while_the_user_talks_on(monkeypatch: Any) -> None:
+    """A long utterance keeps the turn open too: nothing may talk over it, and the net goes once it ends."""
+    handler, conn, task = await _scripted_session(monkeypatch, _wait_for_the_turn)
+    await handler._pending_responses.put(dict(_FOLLOWUP))
+    await _until(lambda: handler._parked_followup is not None)
+    await _feed_mic(handler, 3000, 0.4)  # still talking, well past the wait
+    assert len(conn.created) == 1
+
+    await _feed_mic(handler, 20, 0.4)
+    await _end_session(conn, task)
+    assert len(conn.created) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_quick_safety_net")
+async def test_parked_followup_safety_net_needs_to_hear_the_room(monkeypatch: Any) -> None:
+    """With no microphone frames, or with the local VAD hearing speech, there is no telling the user is silent."""
+    handler, conn, task = await _scripted_session(monkeypatch, _wait_for_the_turn)
+    await handler._pending_responses.put(dict(_FOLLOWUP))
+    await _until(lambda: handler._parked_followup is not None)
+    await asyncio.sleep(0.3)  # no frames at all
+    assert len(conn.created) == 1
+
+    handler._local_speech = True  # the local VAD hears speech the level alone would miss
+    await _feed_mic(handler, 20, 0.3)
+    await _end_session(conn, task)
+    assert len(conn.created) == 1
+
+
+@pytest.mark.asyncio
+async def test_safety_net_request_is_dropped_when_the_user_says_something(monkeypatch: Any) -> None:
+    """Like a follow-up, the plain request is answered by a user turn with words, held or queued."""
+    handler, conn, task = await _scripted_session(monkeypatch, _echo_reply)
+    handler._response_done_event.clear()  # a reply is playing: the sender holds the first request
+    await handler._pending_responses.put(dict(_SAFETY_NET))
+    await _until(lambda: handler._pending_responses.empty())
+    await handler._pending_responses.put(dict(_SAFETY_NET))
+
+    conn.push(_FakeEvent("conversation.item.input_audio_transcription.completed", transcript="hi", item_id="u1"))
+    await _until(lambda: handler._user_turns == 1)
+    handler._response_done_event.set()
+    await asyncio.sleep(0.05)
+    await _end_session(conn, task)
+
+    assert conn.created == []
 
 
 @pytest.mark.asyncio
@@ -1832,7 +1896,7 @@ async def test_parked_followup_safety_net_stands_down_when_the_user_speaks(monke
     await handler._pending_responses.put(dict(_FOLLOWUP))
     await _until(lambda: handler._parked_followup is not None)
     conn.push(_FakeEvent("input_audio_buffer.speech_started"))
-    await asyncio.sleep(0.2)
+    await _feed_mic(handler, 20, 0.3)  # quiet afterwards: only the cancellation keeps it from firing
     await _end_session(conn, task)
 
     assert len(conn.created) == 1
