@@ -85,6 +85,11 @@ class NapController:
         return self._napping
 
     @property
+    def resting(self) -> bool:
+        """Return True while the robot is down in its sleep pose (napping, and not up with its loop stopped)."""
+        return self._napping and not self._up_but_stopped
+
+    @property
     def mic_held(self) -> bool:
         """Return True while the sleep or wake move, or its sound, plays: the microphone input is dropped."""
         return self._moving or time.monotonic() < self._mic_held_until

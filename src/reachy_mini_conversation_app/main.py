@@ -297,7 +297,7 @@ def run(
             # The sleep move takes the body to front quickly: park a turned body at front first, at a safe speed,
             # and stop the movement loop. If the body cannot be brought to front, don't run the sleep move.
             # Not when napping: with the loop stopped, parking would lift the head out of the sleep pose.
-            body_parked = nap_controller.napping
+            body_parked = nap_controller.resting
             if not body_parked:
                 try:
                     body_parked = movement_manager.park_body_at_front()
@@ -306,7 +306,7 @@ def run(
                     movement_manager.stop(reset_to_neutral=False)
                     body_parked = False
 
-            if nap_controller.napping:
+            if nap_controller.resting:
                 logger.info("Already napping in the sleep pose; not running the sleep move again.")
             elif not body_parked:
                 sleep_error = "the body could not be turned back to front, so the sleep move was skipped"
@@ -410,7 +410,7 @@ def run(
         # return is quick, so a turned body is parked at front first, at a
         # safe speed (a no-op once go_to_sleep or a nap has stopped the loop).
         nap_controller.close()
-        if not nap_controller.napping:  # a napping robot stays down in its sleep pose
+        if not nap_controller.resting:  # a napping robot stays down in its sleep pose
             try:
                 movement_manager.park_body_at_front()
             except Exception as e:

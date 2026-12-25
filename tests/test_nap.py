@@ -56,6 +56,7 @@ def test_a_nap_parks_a_turned_body_then_sleeps_and_waking_starts_from_the_measur
         assert nap.napping
         assert robot.calls == ["disable_wobbling", "goto_sleep", "disable_motors"]
         assert not robot.motors_on  # limp at the sleep pose, as the daemon rests
+        assert nap.resting
         assert robot.goto_calls == []  # the loop turned the body, not a direct goto
         assert_safe_bodies(robot.ik_bodies, REAL_TICK_STEP)
         assert abs(robot.ik_bodies[-1]) <= np.deg2rad(1.0)
@@ -348,6 +349,8 @@ def test_a_loop_that_will_not_restart_is_retried_by_the_next_wake() -> None:
         with pytest.raises(moves.MoveRefused):  # and a tool hears it, rather than a move silently dropped
             manager.queue_move(MagicMock())
         wake_ups = robot.calls.count("wake_up")
+
+        assert not nap.resting  # up: shutdown must not take it for lying in the sleep pose
 
         manager.start = start  # type: ignore[method-assign]
         assert nap.wake() == {"status": "awake"}
