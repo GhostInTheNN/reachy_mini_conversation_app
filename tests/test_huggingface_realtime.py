@@ -3158,6 +3158,40 @@ async def test_a_typed_turn_cancelled_by_its_caller_once_sent_still_gets_its_rep
 
 
 @pytest.mark.asyncio
+async def test_a_typed_turn_that_fails_after_its_caller_left_is_logged(caplog: Any) -> None:
+    """The shielded send fails with nobody awaiting it: the error is logged, not left unretrieved."""
+    handler = _plain_handler()
+    handler.connection = MagicMock()
+    sending = asyncio.Event()
+
+    async def slow_create(**_kwargs: Any) -> None:
+        sending.set()
+        await asyncio.sleep(0.05)
+
+    handler.connection.conversation.item.create = AsyncMock(side_effect=slow_create)
+    handler._safe_response_create = AsyncMock(side_effect=RuntimeError("socket closed"))  # type: ignore[method-assign]
+    unretrieved: list[Any] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
+
+    with caplog.at_level(logging.ERROR, logger=hf_mod.__name__):
+        task = asyncio.create_task(handler.say("hello"))
+        await sending.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.1)
+        import gc
+
+        gc.collect()
+        await asyncio.sleep(0)
+
+    loop.set_exception_handler(None)
+    assert "Sending a typed turn failed: RuntimeError: socket closed" in caplog.text
+    assert unretrieved == []
+
+
+@pytest.mark.asyncio
 async def test_no_idle_behavior_while_napping(monkeypatch: Any) -> None:
     """A napping robot makes no idle moves, however long it has been quiet."""
     handler = _plain_handler()

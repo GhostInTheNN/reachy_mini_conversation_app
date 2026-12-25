@@ -285,6 +285,15 @@ def _build_openai_compatible_client_from_realtime_url(
     return client, parsed.connect_query
 
 
+def _log_typed_turn_failure(sending: "asyncio.Future[None]") -> None:
+    """Log a typed turn that failed to send, its caller gone (cancelled) or not: the error is never lost."""
+    if sending.cancelled():
+        return
+    error = sending.exception()
+    if error is not None:
+        logger.error("Sending a typed turn failed: %s: %s", type(error).__name__, error)
+
+
 class HuggingFaceRealtimeHandler(ConversationHandler):
     """Realtime stream handler for the Hugging Face OpenAI-compatible endpoint."""
 
@@ -1105,7 +1114,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # A typed turn speaks to a napping robot like a spoken one: it gets up, then answers.
         await self._wake_from_nap("typed turn", timeout=_SAY_WAKE_TIMEOUT_S)
         # Shielded: the caller (/rpc, on a timeout) cancelling now must not leave the turn sent without its reply.
-        await asyncio.shield(self._send_typed_turn(text))
+        sending = asyncio.ensure_future(self._send_typed_turn(text))
+        sending.add_done_callback(_log_typed_turn_failure)
+        await asyncio.shield(sending)
 
     async def _send_typed_turn(self, text: str) -> None:
         """Add the typed turn to the conversation and ask for the reply."""
