@@ -9,6 +9,7 @@ default_tools = [
   "idle_do_nothing",
   "move_head",
   "look",
+  "antennas",
   "turn_body",
   "go_to_sleep",
   "nap",

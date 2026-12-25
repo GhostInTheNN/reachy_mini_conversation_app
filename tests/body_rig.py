@@ -49,6 +49,7 @@ class FakeRobot:
         self.tracking: list[tuple[str, float, float]] = []  # (event, weight, body yaw then)
         self.ik_bodies: list[float] = []
         self.heads: list[NDArray[np.float64]] = []  # the head each tick, as the robot holds it
+        self.antenna_log: list[tuple[float, float]] = []  # the antennas each tick
         self.calls: list[str] = []  # sleep, wake-up and wobble calls, in order
         self.command_times: list[float] = []
         self.goto_calls: list[dict[str, Any]] = []
@@ -67,6 +68,7 @@ class FakeRobot:
     def set_target(self, head: NDArray[Any], antennas: Any, body_yaw: float) -> None:
         """Run one daemon tick on the app's command."""
         self.antennas = (float(antennas[0]), float(antennas[1]))
+        self.antenna_log.append(self.antennas)
         pose = np.asarray(head, dtype=np.float64)
         if self.face_deg is not None and self.face_target_deg is not None:
             step = self.face_speed * TICK

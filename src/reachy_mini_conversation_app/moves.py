@@ -39,7 +39,7 @@ import time
 import logging
 import threading
 from queue import Empty, Queue
-from typing import Any, Dict, Tuple, Callable
+from typing import Any, Dict, Tuple, Callable, ClassVar, Sequence
 from collections import deque
 from dataclasses import dataclass
 
@@ -113,6 +113,8 @@ SETTLE_BODY_DEG_PER_S = 10.0
 SETTLE_MIN_SECONDS = 1.0
 SETTLE_MAX_SECONDS = 4.0
 MOVE_BLEND_SECONDS = 0.6
+# Average speed of a planned antenna step (AntennaMove), radians per second; minimum jerk peaks at 1.875 times it.
+ANTENNA_RAD_PER_S = 2.0
 
 
 def turn_about_vertical(pose: NDArray[Any], yaw: float) -> NDArray[Any]:
@@ -403,7 +405,26 @@ def _face_following_allowed() -> bool:
     return False
 
 
-class BodyGotoMove(Move):  # type: ignore
+class PlannedMove(Move):  # type: ignore
+    """A move resolved as it starts, from the pose last commanded (``begin``), so it needs no blend in.
+
+    ``drives_head``: the move sets the head, so face following stops before it starts (the daemon's aim would
+    hold the head instead). ``holding``: past its motion, the move only holds a pose, and a queued move cuts it
+    short.
+    """
+
+    drives_head: ClassVar[bool] = True
+
+    def begin(self, start: FullBodyPose, home_body_yaw: float) -> None:
+        """Resolve the move from the pose last commanded and the body's home direction, as it starts."""
+        raise NotImplementedError
+
+    def holding(self, t: float) -> bool:
+        """Return True once the move, at time t, only holds its end pose."""
+        return False
+
+
+class BodyGotoMove(PlannedMove):
     """A goto planned relative to the body, resolved when it starts, from the pose last commanded.
 
     ``body_target`` maps the body's home direction when the move starts to the body yaw to end at. The head ends
@@ -482,6 +503,66 @@ class BodyGotoMove(Move):  # type: ignore
         )
         antennas = (1.0 - eased) * self._start_antennas + eased * self._end_antennas
         return head, antennas, body_yaw
+
+
+class AntennaMove(PlannedMove):
+    """Move the antennas through ``keyframes`` and hold the last, keeping the head and body where they are.
+
+    Each keyframe is (seconds to reach it from the one before, (right, left) in radians); every step eases in and
+    out, and takes longer if need be to keep its average speed within ``ANTENNA_RAD_PER_S`` (timed from where the
+    antennas are when the move starts). The head and body hold the pose last commanded, so face following, if on,
+    keeps the head.
+    """
+
+    drives_head: ClassVar[bool] = False
+
+    def __init__(self, keyframes: Sequence[tuple[float, Tuple[float, float]]], hold_seconds: float = 0.0) -> None:
+        """Plan the antenna motion; ``begin`` takes the head, body and starting antennas when it starts."""
+        if not keyframes:
+            raise ValueError("AntennaMove needs at least one keyframe")
+        self.keyframes = [(max(1e-3, float(seconds)), (float(a[0]), float(a[1]))) for seconds, a in keyframes]
+        self.hold_seconds = max(0.0, float(hold_seconds))
+        self._head = np.eye(4)
+        self._body_yaw = 0.0
+        self._points: list[tuple[float, NDArray[np.float64]]] = []
+        self._motion_seconds = sum(seconds for seconds, _ in self.keyframes)
+
+    def begin(self, start: FullBodyPose, home_body_yaw: float) -> None:
+        """Hold the head and body as last commanded; the antennas start from where they were told to be."""
+        self._head = np.asarray(start[0], dtype=np.float64).copy()
+        self._body_yaw = float(start[2])
+        at = 0.0
+        previous = np.asarray(start[1], dtype=np.float64)
+        self._points = [(0.0, previous)]
+        for seconds, antennas in self.keyframes:
+            target = np.asarray(antennas, dtype=np.float64)
+            at += max(seconds, float(np.max(np.abs(target - previous))) / ANTENNA_RAD_PER_S)
+            self._points.append((at, target))
+            previous = target
+        self._motion_seconds = at
+
+    @property
+    def duration(self) -> float:
+        """Length of the move in seconds, its hold included; final once it has begun."""
+        return self._motion_seconds + self.hold_seconds
+
+    def holding(self, t: float) -> bool:
+        """Return True once only the last keyframe is held."""
+        return t >= self._motion_seconds
+
+    def antennas_at(self, t: float) -> NDArray[np.float64]:
+        """Return the antennas at time t."""
+        if not self._points:
+            raise RuntimeError("AntennaMove evaluated before it began")
+        for (t0, a0), (t1, a1) in zip(self._points, self._points[1:]):
+            if t < t1:
+                eased = _minimum_jerk((t - t0) / (t1 - t0))
+                return np.asarray((1.0 - eased) * a0 + eased * a1, dtype=np.float64)
+        return self._points[-1][1].copy()
+
+    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+        """Evaluate the move at time t."""
+        return self._head.copy(), self.antennas_at(t), self._body_yaw
 
 
 def clone_full_body_pose(pose: FullBodyPose) -> FullBodyPose:
@@ -988,7 +1069,7 @@ class MovementManager:
             or (isinstance(current, SettleMove) and self.move_queue)
             or (
                 # A pose held after a look gives way to the next move.
-                isinstance(current, BodyGotoMove)
+                isinstance(current, PlannedMove)
                 and self.move_queue
                 and self.state.move_start_time is not None
                 and current.holding(current_time - self.state.move_start_time)
@@ -1001,11 +1082,12 @@ class MovementManager:
             self.state.current_move = None
             self.state.move_start_time = None
 
-            if self.move_queue and isinstance(self.move_queue[0], BodyGotoMove):
+            following = self.move_queue[0] if self.move_queue else None
+            if isinstance(following, PlannedMove) and following.drives_head:
                 if self._head_tracking:
                     # The daemon's aim would hold the head and drag the body: stop following first, and wait
                     # for the hand-back before planning the move from the pose.
-                    logger.info("Stopping face following for a body move")
+                    logger.info("Stopping face following for a move that sets the head")
                     self._set_head_tracking_now(False)
                 if current_time < self._handoff_until:
                     return
@@ -1013,12 +1095,12 @@ class MovementManager:
                 move = self.move_queue.popleft()
                 self.state.current_move = move
                 self.state.move_start_time = current_time
-                if isinstance(move, BodyGotoMove):
+                if isinstance(move, PlannedMove):
                     # Planned from what the robot was last told, so it needs no blend in.
                     move.begin(clone_full_body_pose(self._last_commanded_pose), self._body_home_yaw)
-                    if move.sets_home:
-                        self._body_home_yaw = float(np.clip(move.target_body_yaw, -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
-                if isinstance(move, (BreathingMove, SettleMove, BodyGotoMove)) or self.state.last_primary_pose is None:
+                if isinstance(move, BodyGotoMove) and move.sets_home:
+                    self._body_home_yaw = float(np.clip(move.target_body_yaw, -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
+                if isinstance(move, (BreathingMove, SettleMove, PlannedMove)) or self.state.last_primary_pose is None:
                     self._blend = None
                 else:
                     self._blend = (move, clone_full_body_pose(self.state.last_primary_pose))
