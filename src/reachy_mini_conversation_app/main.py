@@ -130,6 +130,7 @@ def run(
         resolve_app_timeout_minutes,
         refresh_runtime_config_from_env,
     )
+    from reachy_mini_conversation_app.timers import TimerBoard
     from reachy_mini_conversation_app.napping import NapController
     from reachy_mini_conversation_app.settings_store import load_settings_into_runtime
     from reachy_mini_conversation_app.startup_settings import load_startup_settings_into_runtime
@@ -196,11 +197,14 @@ def run(
 
     movement_manager = MovementManager(current_robot=robot)
     nap_controller = NapController(robot, movement_manager)
+    # Kitchen timers outlast the realtime session (they run on the app's loop), not the app.
+    timer_board = TimerBoard()
 
     deps = ToolDependencies(
         reachy_mini=robot,
         movement_manager=movement_manager,
         nap=nap_controller,
+        timers=timer_board,
         instance_path=instance_path,
         # --no-camera is a hard off; otherwise the persisted vision.* switch decides.
         camera_enabled=not args.no_camera and config.CAMERA_ENABLED,

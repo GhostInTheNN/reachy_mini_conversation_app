@@ -46,6 +46,8 @@ class ToolDependencies:
     go_to_sleep: Callable[[], dict[str, Any]] | None = None
     # NapController from napping.py: naps keep the app running. None where the runtime cannot nap.
     nap: Any | None = None
+    # TimerBoard from timers.py: the app's kitchen timers. None where the runtime has none.
+    timers: Any | None = None
     # NFC accessory reader (injected at runtime by console.py)
     nfc_client: Any | None = None  # NfcDaemonClient
     blank_tag_present: bool = False  # True while a blank NFC tag is on the reader

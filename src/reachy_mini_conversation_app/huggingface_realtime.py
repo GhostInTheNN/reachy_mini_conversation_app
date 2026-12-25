@@ -92,6 +92,13 @@ _GESTURE_GAP_S: Final[float] = 0.15
 _NAP_WAKE_TIMEOUT_S: Final[float] = 8.0
 # Speech starts remembered per user item, to tell the turn that asked for a nap from the next one.
 _SPEECH_STARTS_KEPT: Final[int] = 16
+# A background announcement (a timer ending) waits this long at most for a session, and for the user to stop
+# speaking; it waits for the reply in progress as tool outputs do.
+_ANNOUNCE_SESSION_WAIT_S: Final[float] = 120.0
+_ANNOUNCE_SPEECH_WAIT_S: Final[float] = 15.0
+_ANNOUNCE_POLL_S: Final[float] = 0.25
+# Marks text the app adds to the conversation, so the model does not take it for the user's words.
+_BACKGROUND_EVENT_MARKER: Final[str] = "[background event, not said by the user]"
 # Server-measured stage timings the speech-to-speech backend attaches to response.done.
 _TURN_LATENCY_METADATA_KEY: Final[str] = "speech_to_speech.turn_latency"
 # speech-to-speech's tool follow-up protocol: a response.create naming the call ids whose
@@ -383,6 +390,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         self._nfc_retry_task: asyncio.Task[None] | None = None
         self._nfc_watchdog_task: asyncio.Task[None] | None = None
+        # Timers that end are announced by the handler in charge, this one from now on.
+        if deps.timers is not None:
+            deps.timers.set_announcer(self.announce)
         self._session_restart_requested = False
         # True from a successful tag write until the switch: blocks new responses.
         self._nfc_transition: bool = False
@@ -1103,6 +1113,38 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         self._mark_activity("say")
         await self._safe_response_create()
+
+    async def announce(self, text: str) -> bool:
+        """Have the robot tell the user about a background event (a timer ending) on its own, out loud.
+
+        Waits for a session, for the user to stop speaking and for the reply in progress, then adds the event to
+        the conversation and asks for a reply. Speaker output is not gated by the microphone, so this plays with
+        the microphone muted. Returns False if no session came up in time.
+        """
+        deadline = time.monotonic() + _ANNOUNCE_SESSION_WAIT_S
+        while self.connection is None:
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(_ANNOUNCE_POLL_S)
+        deadline = time.monotonic() + _ANNOUNCE_SPEECH_WAIT_S
+        while (self._local_speech or self._server_speech) and time.monotonic() < deadline:
+            await asyncio.sleep(_ANNOUNCE_POLL_S)
+        await self._wait_for_response_done_before_tool_result()
+        if self.connection is None:
+            return False
+        await self.connection.conversation.item.create(
+            item={
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": f"{_BACKGROUND_EVENT_MARKER} {text} Tell the user now, briefly."}
+                ],
+            },
+        )
+        self._mark_activity("background_event")
+        await self.output_queue.put(AdditionalOutputs({"role": "assistant", "content": text}))
+        await self._safe_response_create()
+        return True
 
     async def _wake_from_nap(self, reason: str) -> None:
         """Get a napping robot up before it answers; waits at most ``_NAP_WAKE_TIMEOUT_S``."""
