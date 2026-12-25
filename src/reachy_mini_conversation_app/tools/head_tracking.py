@@ -30,10 +30,18 @@ class HeadTracking(Tool):
         "required": ["enabled"],
     }
 
+    def wakes_robot(self, args: Dict[str, Any]) -> bool:
+        """Return True only to start following: stopping leaves a nap alone."""
+        return bool(args.get("enabled", True))
+
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
         """Toggle head tracking."""
         enabled = bool(kwargs.get("enabled", True))
         logger.info("Tool call: head_tracking enabled=%s", enabled)
+        if not enabled and deps.nap is not None and deps.nap.napping:
+            # Following is already off for the nap: just don't restart it on waking.
+            deps.nap.keep_face_following_off()
+            return {"status": "stopped following"}
         if enabled and not config.FACE_FOLLOWING_ENABLED:
             # Not offered while switched off; refuse here too in case it is called anyway.
             return {"status": "face following is switched off on this robot"}

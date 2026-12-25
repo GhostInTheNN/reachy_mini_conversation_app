@@ -75,6 +75,7 @@ class Tool(abc.ABC):
     Tools may override:
       - needs_response: bool = True  # set False to skip the spoken follow-up after this tool runs
       - moves_robot: bool = False  # set True for tools that move the robot: they wake it from a nap first
+      - wakes_robot(args) -> bool  # whether this call wakes the robot from a nap; moves_robot by default
     """
 
     _auto_register: ClassVar[bool] = True
@@ -93,6 +94,10 @@ class Tool(abc.ABC):
             "description": self.description,
             "parameters": self.parameters_schema,
         }
+
+    def wakes_robot(self, args: Dict[str, Any]) -> bool:
+        """Return True if this call, with ``args``, moves the robot, so it must wake it from a nap first."""
+        return self.moves_robot
 
     @abc.abstractmethod
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
@@ -528,7 +533,11 @@ async def _dispatch_tool_call(tool_name: str, args: Dict[str, Any], deps: ToolDe
     if not tool:
         return {"error": f"unknown tool: {tool_name}"}
     try:
-        if tool.moves_robot and deps.nap is not None and deps.nap.napping:
+        if tool.wakes_robot(args) and deps.nap is not None and deps.nap.napping:
+            if deps.nap.lying_down():
+                # Called with the request for the nap: getting straight back up would undo it.
+                logger.info("Skipping %s: lying down for a nap", tool_name)
+                return {"status": f"skipped {tool_name}: I'm lying down for a nap"}
             # A napping robot gets up before it moves: the movement loop is stopped while it naps.
             logger.info("Waking from a nap for %s", tool_name)
             woke = await asyncio.to_thread(deps.nap.wake)

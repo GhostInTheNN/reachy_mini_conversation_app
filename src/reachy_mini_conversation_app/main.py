@@ -296,12 +296,15 @@ def run(
             nap_controller.close()
             # The sleep move takes the body to front quickly: park a turned body at front first, at a safe speed,
             # and stop the movement loop. If the body cannot be brought to front, don't run the sleep move.
-            try:
-                body_parked = movement_manager.park_body_at_front()
-            except Exception as e:
-                logger.error("Could not turn the body back to front before sleeping: %s", e)
-                movement_manager.stop(reset_to_neutral=False)
-                body_parked = False
+            # Not when napping: with the loop stopped, parking would lift the head out of the sleep pose.
+            body_parked = nap_controller.napping
+            if not body_parked:
+                try:
+                    body_parked = movement_manager.park_body_at_front()
+                except Exception as e:
+                    logger.error("Could not turn the body back to front before sleeping: %s", e)
+                    movement_manager.stop(reset_to_neutral=False)
+                    body_parked = False
 
             if nap_controller.napping:
                 logger.info("Already napping in the sleep pose; not running the sleep move again.")
@@ -407,10 +410,11 @@ def run(
         # return is quick, so a turned body is parked at front first, at a
         # safe speed (a no-op once go_to_sleep or a nap has stopped the loop).
         nap_controller.close()
-        try:
-            movement_manager.park_body_at_front()
-        except Exception as e:
-            logger.warning("Could not turn the body back to front before stopping: %s", e)
+        if not nap_controller.napping:  # a napping robot stays down in its sleep pose
+            try:
+                movement_manager.park_body_at_front()
+            except Exception as e:
+                logger.warning("Could not turn the body back to front before stopping: %s", e)
         movement_manager.stop(reset_to_neutral=False)
         try:
             robot.disable_wobbling()

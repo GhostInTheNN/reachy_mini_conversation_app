@@ -147,6 +147,38 @@ def test_a_failed_wake_up_move_keeps_napping_without_starting_the_loop() -> None
     manager.start.assert_not_called()
 
 
+def test_a_failed_sleep_move_gets_up_at_the_sdk_pace_before_the_loop_restarts() -> None:
+    """The head may be partway down: the SDK's wake-up move lifts it before breathing would, quickly."""
+    robot = MagicMock()
+    robot.goto_sleep.side_effect = RuntimeError("timeout")
+    manager = MagicMock()
+    manager.head_tracking_enabled = False
+    manager.park_body_at_front.return_value = True
+    order: list[str] = []
+    robot.wake_up.side_effect = lambda: order.append("wake_up")
+    manager.start.side_effect = lambda: order.append("start")
+    nap = NapController(robot, manager)
+
+    assert "sleep move failed" in nap.nap()["error"]
+    assert order == ["wake_up", "start"]
+    assert not nap.napping
+
+
+def test_a_failed_sleep_move_that_cannot_get_up_stays_down_until_woken() -> None:
+    """If the wake-up move fails too, the loop stays stopped rather than pull the head up at breathing speed."""
+    robot = MagicMock()
+    robot.goto_sleep.side_effect = RuntimeError("timeout")
+    robot.wake_up.side_effect = RuntimeError("timeout")
+    manager = MagicMock()
+    manager.head_tracking_enabled = False
+    manager.park_body_at_front.return_value = True
+    nap = NapController(robot, manager)
+
+    assert "stay down" in nap.nap()["error"]
+    assert nap.napping
+    manager.start.assert_not_called()
+
+
 def test_the_turn_that_asked_for_the_nap_does_not_wake_it() -> None:
     """Speech that began before the nap asked for it; speech after it, or of unknown start, is new."""
     nap = NapController(MagicMock(), MagicMock(head_tracking_enabled=False))
@@ -174,6 +206,7 @@ def test_a_closed_controller_neither_naps_nor_wakes() -> None:
 def _napping_deps() -> tuple[ToolDependencies, MagicMock]:
     nap = MagicMock()
     nap.napping = True
+    nap.lying_down.return_value = False
     nap.wake.return_value = {"status": "awake"}
     deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), nap=nap)
     return deps, nap
@@ -212,10 +245,62 @@ async def test_a_tool_that_does_not_move_leaves_the_nap_alone(monkeypatch: pytes
     """Asking for the time does not wake the robot."""
     deps, nap = _napping_deps()
     tool = MagicMock(moves_robot=False, return_value=asyncio.sleep(0, result={"ok": True}))
+    tool.wakes_robot.return_value = False
     monkeypatch.setattr(core_tools, "get_tools", lambda: {"get_time": tool})
 
     assert await core_tools.dispatch_tool_call("get_time", "{}", deps) == {"ok": True}
     nap.wake.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_moving_tool_called_with_the_nap_does_not_undo_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A gesture in the same reply as the nap is skipped instead of getting the robot straight back up."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    deps = ToolDependencies(reachy_mini=robot, movement_manager=manager, nap=nap)  # type: ignore[arg-type]
+    monkeypatch.setattr(core_tools, "get_tools", lambda: {"move_head": MoveHead()})
+    try:
+        nap.nap()
+        result = await core_tools.dispatch_tool_call("move_head", '{"direction": "left"}', deps)
+        assert "lying down for a nap" in result["status"]
+        assert nap.napping and "wake_up" not in robot.calls
+
+        # Later, a moving tool is a new request: it wakes the robot.
+        monkeypatch.setattr("reachy_mini_conversation_app.napping.NAP_SETTLE_S", 0.0)
+        assert await core_tools.dispatch_tool_call("move_head", '{"direction": "left"}', deps) == {
+            "status": "looking left"
+        }
+        assert not nap.napping and "wake_up" in robot.calls
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+@pytest.mark.asyncio
+async def test_stopping_face_following_while_napping_does_not_wake_and_sticks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """'Stop following me' during a nap leaves the robot down, and following stays off once it wakes."""
+    from reachy_mini_conversation_app.tools.head_tracking import HeadTracking
+
+    monkeypatch.setattr(moves.config, "FACE_FOLLOWING_ENABLED", True)
+    monkeypatch.setattr("reachy_mini_conversation_app.napping.NAP_SETTLE_S", 0.0)
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    deps = ToolDependencies(reachy_mini=robot, movement_manager=manager, nap=nap)  # type: ignore[arg-type]
+    monkeypatch.setattr(core_tools, "get_tools", lambda: {"head_tracking": HeadTracking()})
+    try:
+        manager.set_head_tracking(True)
+        _wait(lambda: manager._head_tracking)
+        nap.nap()
+        result = await core_tools.dispatch_tool_call("head_tracking", '{"enabled": false}', deps)
+        assert result == {"status": "stopped following"}
+        assert nap.napping
+        nap.wake()
+        time.sleep(0.3)
+        assert [event for event, _, _ in robot.tracking] == ["start", "stop"]
+        assert not manager._head_tracking
+    finally:
+        manager.stop(reset_to_neutral=False)
 
 
 def test_every_tool_that_moves_the_robot_wakes_it() -> None:

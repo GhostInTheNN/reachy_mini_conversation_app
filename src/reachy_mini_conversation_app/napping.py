@@ -5,7 +5,8 @@ idle moves, gestures or emotions), and runs the SDK's sleep move. Waking runs th
 the movement loop again from the pose the robot reports, so nothing snaps.
 
 The robot wakes when the user speaks to it again, when the microphone is unmuted (a wakeword service does this),
-with the ``wake_up`` tool, and before any tool that moves it runs (see ``Tool.moves_robot``).
+with the ``wake_up`` tool, and before any tool that moves it runs (see ``Tool.wakes_robot``). A moving tool called
+with the request for the nap (while it goes down, or within ``NAP_SETTLE_S``) is skipped instead.
 """
 
 from __future__ import annotations
@@ -16,6 +17,10 @@ from typing import Any
 
 
 logger = logging.getLogger(__name__)
+
+# A tool that moves the robot, called while a nap is going down or this soon after, came with the request for the
+# nap (the same reply): it is skipped rather than getting the robot straight back up.
+NAP_SETTLE_S = 5.0
 
 
 class NapController:
@@ -29,12 +34,24 @@ class NapController:
         self._napping = False
         self._closed = False
         self._nap_began_at: float | None = None
+        self._nap_settled_at: float | None = None
         self._follow_face_on_wake = False
 
     @property
     def napping(self) -> bool:
         """Return True from the moment a nap is asked for until the robot is awake again."""
         return self._napping
+
+    def lying_down(self) -> bool:
+        """Return True while a nap is going down and for ``NAP_SETTLE_S`` after it is down."""
+        if not self._napping:
+            return False
+        settled = self._nap_settled_at
+        return settled is None or time.monotonic() - settled < NAP_SETTLE_S
+
+    def keep_face_following_off(self) -> None:
+        """Do not restart face following on waking (the user asked to stop it during the nap)."""
+        self._follow_face_on_wake = False
 
     def spoken_before_nap(self, speech_started_at: float | None) -> bool:
         """Return True if speech that began at ``speech_started_at`` (``time.monotonic()``) predates this nap.
@@ -54,6 +71,7 @@ class NapController:
                 return {"status": "already napping"}
             self._napping = True
             self._nap_began_at = time.monotonic()
+            self._nap_settled_at = None
             logger.info("Taking a nap")
             manager = self._movement_manager
             self._follow_face_on_wake = bool(manager.head_tracking_enabled)
@@ -81,11 +99,20 @@ class NapController:
                     self._robot.goto_sleep()
                 except Exception as e:
                     error = f"the sleep move failed: {type(e).__name__}: {e}"
+                    # The head may be partway down: get up at the SDK's pace before the loop takes over, or
+                    # breathing would pull it up in a second.
+                    try:
+                        self._robot.wake_up()
+                    except Exception as wake_error:
+                        logger.error("Not napping: %s; the wake-up move failed too: %s", error, wake_error)
+                        self._nap_settled_at = time.monotonic()
+                        return {"error": f"{error}; I could not get back up, so I stay down until woken"}
             if error is not None:
                 logger.error("Not napping: %s", error)
                 resumed = self._resume()
                 self._napping = False
                 return {"error": error if resumed is None else f"{error}; {resumed}"}
+            self._nap_settled_at = time.monotonic()
             return {"status": "napping; I wake up when spoken to"}
 
     def wake(self) -> dict[str, Any]:
@@ -105,6 +132,7 @@ class NapController:
             resumed = self._resume()
             self._napping = False
             self._nap_began_at = None
+            self._nap_settled_at = None
             if resumed is not None:
                 return {"error": f"awake, but {resumed}"}
             return {"status": "awake"}
