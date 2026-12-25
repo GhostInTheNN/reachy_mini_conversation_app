@@ -1,8 +1,10 @@
 """Napping: the robot lies down in its sleep pose while the app keeps running and listening.
 
 A nap parks the body at front (the usual safe turn), stops the movement loop, so nothing moves it (no breathing,
-idle moves, gestures or emotions), and runs the SDK's sleep move. Waking runs the SDK's wake-up move, then starts
-the movement loop again from the pose the robot reports, so nothing snaps.
+idle moves, gestures or emotions), runs the SDK's sleep move and turns the motors off: it rests limp at the sleep
+pose, as the daemon does. Waking turns the motors back on (the daemon holds the pose it finds), brings a body pushed
+round while limp back to front gently, runs the SDK's wake-up move, then starts the movement loop again from the pose
+the robot reports, so nothing snaps.
 
 The SDK's sleep and wake moves play a sound the microphone would hear: it could cut the reply just begun, or be
 transcribed as the user and wake the robot. The microphone input is held shut while they play (``mic_held``), apart
@@ -21,7 +23,10 @@ import threading
 from typing import Any, Iterator
 from contextlib import contextmanager
 
+import numpy as np
+
 from reachy_mini.utils.constants import ASSETS_ROOT_PATH
+from reachy_mini_conversation_app.moves import turn_about_vertical
 
 
 logger = logging.getLogger(__name__)
@@ -43,6 +48,12 @@ _WAKE_UP_SOUND_S = _sound_seconds("wake_up.wav", 0.41)
 _GO_SLEEP_MOVE_AFTER_SOUND_S = 2.0
 _WAKE_UP_MOVE_AFTER_SOUND_S = 0.4
 MIC_TAIL_S = 0.5
+# Let the sleep move come to rest before the torque goes.
+SETTLE_BEFORE_LIMP_S = 0.3
+# A body pushed round while limp, further than this, is brought back to front before the wake-up move, on average at
+# most this fast (minimum jerk peaks at 1.875 times that, 60°/s).
+PUSHED_BODY_DEG = 2.0
+PUSHED_BODY_DEG_PER_S = 32.0
 
 # A tool that moves the robot, called while a nap is going down or this soon after, came with the request for the
 # nap (the same reply): it is skipped rather than getting the robot straight back up.
@@ -158,6 +169,12 @@ class NapController:
                 resumed = self._resume()
                 self._napping = False
                 return {"error": error if resumed is None else f"{error}; {resumed}"}
+            # Rest limp at the sleep pose, as the daemon does.
+            time.sleep(SETTLE_BEFORE_LIMP_S)
+            try:
+                self._robot.disable_motors()
+            except Exception as e:
+                logger.warning("Could not turn the motors off for the nap; resting powered: %s", e)
             self._nap_settled_at = time.monotonic()
             return {"status": "napping; I wake up when spoken to"}
 
@@ -171,7 +188,7 @@ class NapController:
             logger.info("Waking up from a nap")
             try:
                 with self._holding_mic(_WAKE_UP_SOUND_S - _WAKE_UP_MOVE_AFTER_SOUND_S):
-                    self._robot.wake_up()
+                    self._get_up()
             except Exception as e:
                 # The robot is still down: starting the loop now would pull it up at breathing speed.
                 logger.error("The wake-up move failed; still napping: %s", e)
@@ -197,6 +214,24 @@ class NapController:
         """
         with self._lock:
             self._closed = True
+
+    def _get_up(self) -> None:
+        """Power the motors, bring a body pushed while limp back to front, then run the SDK's wake-up move."""
+        robot = self._robot
+        robot.enable_motors()  # the daemon pins every target to the measured pose first: nothing snaps
+        head_joints, _ = robot.get_current_joint_positions()
+        body_yaw = float(head_joints[0])
+        body_degrees = abs(float(np.degrees(body_yaw)))
+        if body_degrees > PUSHED_BODY_DEG:
+            logger.info("The body was turned %.0f° while napping; bringing it back to front", body_degrees)
+            # The head turned with the body: carry it round, so it keeps its pose relative to the body.
+            head = np.asarray(robot.get_current_head_pose(), dtype=np.float64)
+            robot.goto_target(
+                head=turn_about_vertical(head, -body_yaw),
+                duration=max(1.0, body_degrees / PUSHED_BODY_DEG_PER_S),
+                body_yaw=0.0,
+            )
+        robot.wake_up()
 
     def _resume(self) -> str | None:
         """Start the movement loop again from the measured pose and the speech wobble; return what failed."""

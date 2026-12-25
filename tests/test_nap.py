@@ -26,6 +26,12 @@ LIMIT_DEG = float(np.degrees(BODY_HOME_LIMIT))
 REAL_TICK_STEP = MAX_BODY_YAW_SPEED * 1.5 / moves.CONTROL_LOOP_FREQUENCY_HZ
 
 
+@pytest.fixture(autouse=True)
+def _no_settling_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Go limp straight after the sleep move (the robot's own wait is for a real move to come to rest)."""
+    monkeypatch.setattr(napping, "SETTLE_BEFORE_LIMP_S", 0.0)
+
+
 def _started(robot: FakeRobot) -> MovementManager:
     manager = MovementManager(robot)  # type: ignore[arg-type]
     manager.start()
@@ -48,7 +54,8 @@ def test_a_nap_parks_a_turned_body_then_sleeps_and_waking_starts_from_the_measur
     try:
         assert nap.nap()["status"].startswith("napping")
         assert nap.napping
-        assert robot.calls == ["disable_wobbling", "goto_sleep"]
+        assert robot.calls == ["disable_wobbling", "goto_sleep", "disable_motors"]
+        assert not robot.motors_on  # limp at the sleep pose, as the daemon rests
         assert robot.goto_calls == []  # the loop turned the body, not a direct goto
         assert_safe_bodies(robot.ik_bodies, REAL_TICK_STEP)
         assert abs(robot.ik_bodies[-1]) <= np.deg2rad(1.0)
@@ -64,7 +71,15 @@ def test_a_nap_parks_a_turned_body_then_sleeps_and_waking_starts_from_the_measur
         asleep_ticks = len(robot.ik_bodies)
         assert nap.wake() == {"status": "awake"}
         assert not nap.napping
-        assert robot.calls == ["disable_wobbling", "goto_sleep", "wake_up", "enable_wobbling"]
+        assert robot.calls == [
+            "disable_wobbling",
+            "goto_sleep",
+            "disable_motors",
+            "enable_motors",
+            "wake_up",
+            "enable_wobbling",
+        ]
+        assert robot.motors_on
         _wait(lambda: len(robot.ik_bodies) > asleep_ticks + 60)
         # The first command after waking is the pose the robot reports: the initial pose, facing front.
         np.testing.assert_allclose(robot.heads[asleep_ticks], np.eye(4), atol=1e-6)
@@ -154,6 +169,65 @@ def test_speech_heard_while_the_nap_goes_down_does_not_wake_it() -> None:
         assert nap.spoken_before_nap(heard[0])
         assert not nap.spoken_before_nap(time.monotonic() + 0.01)
         assert not nap.spoken_before_nap(None)
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+@pytest.mark.parametrize("pushed_deg", [40.0, -120.0])
+def test_a_body_pushed_round_while_limp_comes_back_to_front_gently_before_getting_up(pushed_deg: float) -> None:
+    """Motors on first, then the body back to front at 32°/s at most with the head carried round, then wake-up."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    try:
+        nap.nap()
+        # Someone turns the limp robot by hand: the head goes round with the body.
+        robot.body_yaw = float(np.deg2rad(pushed_deg))
+        robot.head = moves.turn_about_vertical(robot.head, robot.body_yaw)
+        held: list[bool] = []
+        goto_target = robot.goto_target
+        robot.goto_target = (  # type: ignore[method-assign]
+            lambda *args, **kwargs: held.append(nap.mic_held) or goto_target(*args, **kwargs)
+        )
+        start = len(robot.calls)
+
+        assert nap.wake() == {"status": "awake"}
+
+        assert robot.calls[start:] == ["enable_motors", "goto_target", "wake_up", "enable_wobbling"]
+        assert robot.goto_calls[-1] == {"duration": pytest.approx(abs(pushed_deg) / 32.0), "body_yaw": 0.0}
+        assert held == [True]
+        np.testing.assert_allclose(robot.head, np.eye(4), atol=1e-9)  # then the wake-up move
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+def test_a_body_left_at_front_while_limp_needs_no_turn() -> None:
+    """Within 2°, the wake-up move runs straight after the motors come on."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    try:
+        nap.nap()
+        robot.body_yaw = float(np.deg2rad(1.5))
+        start = len(robot.calls)
+        nap.wake()
+        assert robot.calls[start:] == ["enable_motors", "wake_up", "enable_wobbling"]
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+def test_motors_that_do_not_come_on_leave_the_robot_napping() -> None:
+    """No goto runs on limp motors, and the loop does not start."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    try:
+        nap.nap()
+        robot.enable_motors = MagicMock(side_effect=RuntimeError("no answer"))  # type: ignore[method-assign]
+        start = len(robot.calls)
+        assert "could not wake up" in nap.wake()["error"]
+        assert nap.napping and robot.calls[start:] == []
+        assert manager._thread is None
     finally:
         manager.stop(reset_to_neutral=False)
 

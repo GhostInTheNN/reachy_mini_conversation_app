@@ -53,6 +53,7 @@ class FakeRobot:
         self.calls: list[str] = []  # sleep, wake-up and wobble calls, in order
         self.command_times: list[float] = []
         self.goto_calls: list[dict[str, Any]] = []
+        self.motors_on = True
         # The daemon's face following
         self.tracking_enabled = False
         self.weight = 0.0
@@ -130,11 +131,33 @@ class FakeRobot:
         """Report the face while following."""
         return SimpleNamespace(detected=self.tracking_enabled and self.face_deg is not None)
 
-    def goto_target(self, head: Any, antennas: Any, duration: float, body_yaw: float) -> None:
-        """Record a goto and end at its target, as a daemon goto would."""
+    def goto_target(
+        self,
+        head: Any = None,
+        antennas: Any = None,
+        duration: float = 0.5,
+        method: Any = None,
+        body_yaw: float | None = 0.0,
+    ) -> None:
+        """Record a goto and end at its target, as a daemon goto would; None keeps that part as it is."""
+        self.calls.append("goto_target")
         self.goto_calls.append({"duration": duration, "body_yaw": body_yaw})
-        self.head = np.asarray(head, dtype=np.float64)
-        self.body_yaw = float(body_yaw)
+        if head is not None:
+            self.head = np.asarray(head, dtype=np.float64).copy()
+        if antennas is not None:
+            self.antennas = (float(antennas[0]), float(antennas[1]))
+        if body_yaw is not None:
+            self.body_yaw = float(body_yaw)
+
+    def enable_motors(self) -> None:
+        """Turn the motors on; the daemon holds the pose it finds."""
+        self.calls.append("enable_motors")
+        self.motors_on = True
+
+    def disable_motors(self) -> None:
+        """Turn the motors off: limp."""
+        self.calls.append("disable_motors")
+        self.motors_on = False
 
     def goto_sleep(self) -> None:
         """End in the SDK's sleep pose; its gotos leave the body yaw at front."""
