@@ -3083,6 +3083,49 @@ async def test_a_typed_turn_during_the_wake_still_gets_its_reply() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_typed_turn_does_not_wait_long_for_a_slow_wake(monkeypatch: Any) -> None:
+    """A wake slower than the typed turn's wait: the turn is sent anyway, within /rpc's budget."""
+    monkeypatch.setattr(hf_mod, "_SAY_WAKE_TIMEOUT_S", 0.1)
+    handler = _plain_handler()
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock()
+    handler._safe_response_create = AsyncMock()  # type: ignore[method-assign]
+    nap = _napping(handler, began_at=time.monotonic())
+    nap.wake.side_effect = lambda: time.sleep(0.5) or {"status": "awake"}
+
+    started = time.monotonic()
+    await handler.say("hello?")
+
+    assert time.monotonic() - started < 0.4
+    handler.connection.conversation.item.create.assert_awaited_once()
+    handler._safe_response_create.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_a_typed_turn_cancelled_by_its_caller_once_sent_still_gets_its_reply() -> None:
+    """/rpc giving up on conversation.say mid-send does not leave the turn in the conversation unanswered."""
+    handler = _plain_handler()
+    handler.connection = MagicMock()
+    sending = asyncio.Event()
+
+    async def slow_create(**_kwargs: Any) -> None:
+        sending.set()
+        await asyncio.sleep(0.1)
+
+    handler.connection.conversation.item.create = AsyncMock(side_effect=slow_create)
+    handler._safe_response_create = AsyncMock()  # type: ignore[method-assign]
+
+    task = asyncio.create_task(handler.say("are you there?"))
+    await sending.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.2)
+
+    handler._safe_response_create.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
 async def test_no_idle_behavior_while_napping(monkeypatch: Any) -> None:
     """A napping robot makes no idle moves, however long it has been quiet."""
     handler = _plain_handler()

@@ -90,6 +90,8 @@ _GESTURE_LOAD_POLL_S: Final[float] = 0.25
 _GESTURE_GAP_S: Final[float] = 0.15
 # A user turn waits this long at most for the robot to get up from a nap (the wake-up move takes about 2.5 s).
 _NAP_WAKE_TIMEOUT_S: Final[float] = 8.0
+# A typed turn waits less: /rpc gives conversation.say 10 s in all.
+_SAY_WAKE_TIMEOUT_S: Final[float] = 4.0
 # Speech starts remembered per user item, to tell the turn that asked for a nap from the next one.
 _SPEECH_STARTS_KEPT: Final[int] = 16
 # A background announcement (a timer ending) waits this long at most for a session, and for the user to stop
@@ -1101,7 +1103,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if not self.connection:
             raise RuntimeError("say: no active session")
         # A typed turn speaks to a napping robot like a spoken one: it gets up, then answers.
-        await self._wake_from_nap("typed turn")
+        await self._wake_from_nap("typed turn", timeout=_SAY_WAKE_TIMEOUT_S)
+        # Shielded: the caller (/rpc, on a timeout) cancelling now must not leave the turn sent without its reply.
+        await asyncio.shield(self._send_typed_turn(text))
+
+    async def _send_typed_turn(self, text: str) -> None:
+        """Add the typed turn to the conversation and ask for the reply."""
         if not self.connection:
             raise RuntimeError("say: no active session")
         await self.connection.conversation.item.create(
@@ -1152,16 +1159,16 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         timers = self.deps.timers
         return timers is not None and not timers.announces_with(self.announce)
 
-    async def _wake_from_nap(self, reason: str) -> None:
-        """Get a napping robot up before it answers; waits at most ``_NAP_WAKE_TIMEOUT_S``."""
+    async def _wake_from_nap(self, reason: str, timeout: float = _NAP_WAKE_TIMEOUT_S) -> None:
+        """Get a napping robot up before it answers; waits at most ``timeout``, then answers anyway."""
         nap = self.deps.nap
         if nap is None or not nap.napping:
             return
         logger.info("Waking from a nap before answering: %s", reason)
         try:
-            result = await asyncio.wait_for(asyncio.to_thread(nap.wake), timeout=_NAP_WAKE_TIMEOUT_S)
+            result = await asyncio.wait_for(asyncio.to_thread(nap.wake), timeout=timeout)
         except asyncio.TimeoutError:
-            logger.warning("Still getting up after %.0f s; answering anyway", _NAP_WAKE_TIMEOUT_S)
+            logger.warning("Still getting up after %.0f s; answering anyway", timeout)
             return
         if "error" in result:
             logger.warning("Could not wake from the nap: %s", result["error"])
