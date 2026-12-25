@@ -232,3 +232,41 @@ async def test_an_announcement_with_no_session_gives_up(monkeypatch: Any) -> Non
     monkeypatch.setattr(hf_mod, "_ANNOUNCE_SESSION_WAIT_S", 0.05)
     monkeypatch.setattr(hf_mod, "_ANNOUNCE_POLL_S", 0.01)
     assert not await _handler().announce("done")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fast_time")
+async def test_a_handler_replaced_while_waiting_hands_the_announcement_to_the_new_one(monkeypatch: Any) -> None:
+    """A settings change rebuilds the handler: the old one, still waiting for a session, gives up; the new one speaks."""
+    monkeypatch.setattr(hf_mod, "_ANNOUNCE_POLL_S", 0.01)
+    board = TimerBoard()
+    old = _handler(board)  # no session yet: it waits
+    await SetTimer()(_deps(board), seconds=10)
+    await asyncio.sleep(0.03)  # the timer ended; the old handler is waiting
+    new = _handler(board)
+    new.connection = MagicMock()
+    new.connection.conversation.item.create = AsyncMock()
+    new._safe_response_create = AsyncMock()  # type: ignore[method-assign]
+    await asyncio.sleep(0.1)
+    assert old.connection is None
+    new._safe_response_create.assert_awaited_once_with()
+    assert "10 seconds timer" in new.connection.conversation.item.create.call_args.kwargs["item"]["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_an_announcement_waits_out_a_personality_switch(monkeypatch: Any) -> None:
+    """During an NFC switch replies are dropped: the announcement waits for it to end instead of going unheard."""
+    monkeypatch.setattr(hf_mod, "_ANNOUNCE_POLL_S", 0.01)
+    handler = _handler()
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock()
+    handler._safe_response_create = AsyncMock()  # type: ignore[method-assign]
+    handler._nfc_transition = True
+
+    task = asyncio.create_task(handler.announce("done"))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    handler.connection.conversation.item.create.assert_not_awaited()
+    handler._nfc_transition = False
+    assert await asyncio.wait_for(task, 1.0)
+    handler._safe_response_create.assert_awaited_once_with()

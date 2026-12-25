@@ -1117,20 +1117,21 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     async def announce(self, text: str) -> bool:
         """Have the robot tell the user about a background event (a timer ending) on its own, out loud.
 
-        Waits for a session, for the user to stop speaking and for the reply in progress, then adds the event to
-        the conversation and asks for a reply. Speaker output is not gated by the microphone, so this plays with
-        the microphone muted. Returns False if no session came up in time.
+        Waits for a session (and the end of an NFC personality switch), for the user to stop speaking and for the
+        reply in progress, then adds the event to the conversation and asks for a reply. Speaker output is not
+        gated by the microphone, so this plays with the microphone muted. Returns False if no session came up in
+        time, or a newer handler took over announcing, which the board then hands the event to.
         """
         deadline = time.monotonic() + _ANNOUNCE_SESSION_WAIT_S
-        while self.connection is None:
-            if time.monotonic() >= deadline:
+        while self.connection is None or self._nfc_transition:
+            if time.monotonic() >= deadline or self._announcer_replaced():
                 return False
             await asyncio.sleep(_ANNOUNCE_POLL_S)
         deadline = time.monotonic() + _ANNOUNCE_SPEECH_WAIT_S
         while (self._local_speech or self._server_speech) and time.monotonic() < deadline:
             await asyncio.sleep(_ANNOUNCE_POLL_S)
         await self._wait_for_response_done_before_tool_result()
-        if self.connection is None:
+        if self.connection is None or self._nfc_transition or self._announcer_replaced():
             return False
         await self.connection.conversation.item.create(
             item={
@@ -1142,9 +1143,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             },
         )
         self._mark_activity("background_event")
-        await self.output_queue.put(AdditionalOutputs({"role": "assistant", "content": text}))
         await self._safe_response_create()
         return True
+
+    def _announcer_replaced(self) -> bool:
+        """Return True once a newer handler announces the timers (this one was replaced)."""
+        timers = self.deps.timers
+        return timers is not None and not timers.announces_with(self.announce)
 
     async def _wake_from_nap(self, reason: str) -> None:
         """Get a napping robot up before it answers; waits at most ``_NAP_WAKE_TIMEOUT_S``."""

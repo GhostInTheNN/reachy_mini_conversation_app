@@ -78,6 +78,10 @@ class TimerBoard:
         """Make ``announcer`` speak the timers that end from now on (the active conversation handler's)."""
         self._announcer = announcer
 
+    def announces_with(self, announcer: Announcer) -> bool:
+        """Return True if ``announcer`` is the one timers are announced with."""
+        return self._announcer == announcer
+
     def start(self, seconds: float, label: str = "") -> Timer | str:
         """Start a timer on the running event loop; return it, or why it cannot start."""
         if not 1 <= seconds <= MAX_SECONDS:
@@ -115,12 +119,13 @@ class TimerBoard:
         self._timers.pop(timer.id, None)
         text = timer.announcement()
         logger.info("Timer %s finished: %s", timer.id, text)
-        announcer = self._announcer
-        if announcer is None:
-            logger.warning("No conversation to announce timer %s: %s", timer.id, text)
-            return
-        try:
-            if not await announcer(text):
-                logger.warning("Timer %s could not be announced: %s", timer.id, text)
-        except Exception as e:
-            logger.error("Announcing timer %s failed: %s", timer.id, e)
+        tried: list[Announcer] = []
+        while (announcer := self._announcer) is not None and announcer not in tried:
+            # A handler replaced while it waited for a session gives up: the one that took over tries next.
+            tried.append(announcer)
+            try:
+                if await announcer(text):
+                    return
+            except Exception as e:
+                logger.error("Announcing timer %s failed: %s", timer.id, e)
+        logger.warning("Timer %s could not be announced: %s", timer.id, text)
