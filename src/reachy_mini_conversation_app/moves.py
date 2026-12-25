@@ -16,6 +16,10 @@ Threading model
 
 Units and frames
 - Antennas and `body_yaw` are in radians.
+- Head poses are in the world frame. The body has a home direction (`body_home_yaw`), set by the last
+  `GotoQueueMove` to start (front, 0.0, at startup). Breathing and the listening settle rest facing it,
+  and recorded emotions, gestures and dances play turned toward it, so a body turn stays until a goto
+  move turns the body again.
 
 Safety
 - Listening freezes antennas, then blends them back on unfreeze.
@@ -40,7 +44,7 @@ from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.move import Move
 from reachy_mini.utils.interpolation import compose_world_offset, linear_pose_interpolation
-from reachy_mini_conversation_app.dance_emotion_moves import EmotionQueueMove
+from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove, DanceQueueMove, EmotionQueueMove
 
 
 logger = logging.getLogger(__name__)
@@ -52,6 +56,10 @@ CONTROL_LOOP_FREQUENCY_HZ = 60.0  # Hz - Target frequency for the movement contr
 FullBodyPose = Tuple[NDArray[np.float32], Tuple[float, float], float]  # (head_pose_4x4, antennas, body_yaw)
 
 REST_ANTENNAS = (-0.1745, 0.1745)  # ~10° offset to reduce shaking
+# The body's mechanical limit either way from the front, as the SDK's kinematics enforce it.
+MAX_BODY_YAW = float(np.deg2rad(160.0))
+# Breathing brings the body back to its home direction no faster than this.
+BREATHING_BODY_DEG_PER_S = 60.0
 # While the robot listens, a held pose returns to rest at these average speeds: slow, so the motors stay quiet
 # near the microphones. The minimum-jerk profile peaks at about twice the average.
 SETTLE_HEAD_DEG_PER_S = 8.0
@@ -63,6 +71,18 @@ SETTLE_MAX_SECONDS = 4.0
 MOVE_BLEND_SECONDS = 0.6
 
 
+def turn_about_vertical(pose: NDArray[Any], yaw: float) -> NDArray[Any]:
+    """Return a world-frame head ``pose`` carried round the vertical axis by ``yaw`` radians, as a body turn does.
+
+    Head poses are in the world frame, so a pose authored for a body facing front points the same way after the
+    body turns. Composing it with the turn keeps the head where it was relative to the body.
+    """
+    c, s = float(np.cos(yaw)), float(np.sin(yaw))
+    rotation = np.eye(4)
+    rotation[:2, :2] = ((c, -s), (s, c))
+    return np.asarray(rotation @ np.asarray(pose, dtype=np.float64), dtype=np.float64)
+
+
 class BreathingMove(Move):  # type: ignore
     """Breathing move with interpolation to neutral and then continuous breathing patterns."""
 
@@ -71,6 +91,8 @@ class BreathingMove(Move):  # type: ignore
         interpolation_start_pose: NDArray[np.float32],
         interpolation_start_antennas: Tuple[float, float],
         interpolation_duration: float = 1.0,
+        body_yaw: float = 0.0,
+        interpolation_start_body_yaw: float | None = None,
     ):
         """Initialize breathing move.
 
@@ -78,14 +100,20 @@ class BreathingMove(Move):  # type: ignore
             interpolation_start_pose: 4x4 matrix of current head pose to interpolate from
             interpolation_start_antennas: Current antenna positions to interpolate from
             interpolation_duration: Duration of interpolation to neutral (seconds)
+            body_yaw: Direction the body faces while breathing (radians); neutral is relative to it
+            interpolation_start_body_yaw: Current body yaw to interpolate from; defaults to ``body_yaw``
 
         """
         self.interpolation_start_pose = interpolation_start_pose
         self.interpolation_start_antennas = np.array(interpolation_start_antennas)
         self.interpolation_duration = interpolation_duration
+        self.body_yaw = float(body_yaw)
+        self.interpolation_start_body_yaw = (
+            self.body_yaw if interpolation_start_body_yaw is None else float(interpolation_start_body_yaw)
+        )
 
-        # Neutral positions for breathing base
-        self.neutral_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
+        # Neutral positions for breathing base, facing where the body faces
+        self.neutral_head_pose = turn_about_vertical(create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), self.body_yaw)
         self.neutral_antennas = np.array([-0.1745, 0.1745])  # ~10° offset to reduce shaking
 
         # Breathing parameters
@@ -117,6 +145,7 @@ class BreathingMove(Move):  # type: ignore
                 1 - interpolation_t
             ) * self.interpolation_start_antennas + interpolation_t * self.neutral_antennas
             antennas = antennas_interp.astype(np.float64)
+            body_yaw = (1 - interpolation_t) * self.interpolation_start_body_yaw + interpolation_t * self.body_yaw
 
         else:
             # Phase 2: Breathing patterns from neutral base
@@ -124,14 +153,17 @@ class BreathingMove(Move):  # type: ignore
 
             # Gentle z-axis breathing
             z_offset = self.breathing_z_amplitude * np.sin(2 * np.pi * self.breathing_frequency * breathing_time)
-            head_pose = create_head_pose(x=0, y=0, z=z_offset, roll=0, pitch=0, yaw=0, degrees=True, mm=False)
+            head_pose = turn_about_vertical(
+                create_head_pose(x=0, y=0, z=z_offset, roll=0, pitch=0, yaw=0, degrees=True, mm=False), self.body_yaw
+            )
 
             # Antenna sway (opposite directions)
             antenna_sway = self.antenna_sway_amplitude * np.sin(2 * np.pi * self.antenna_frequency * breathing_time)
             antennas = np.array([antenna_sway, -antenna_sway], dtype=np.float64)
+            body_yaw = self.body_yaw
 
         # Return in official Move interface format: (head_pose, antennas_array, body_yaw)
-        return (head_pose, antennas, 0.0)
+        return (head_pose, antennas, body_yaw)
 
 
 def _minimum_jerk(progress: float) -> float:
@@ -151,9 +183,14 @@ def blend_full_body_pose(start: FullBodyPose, target: FullBodyPose, progress: fl
     return head, antennas, (1.0 - eased) * start[2] + eased * target[2]
 
 
-def _settle_seconds(pose: FullBodyPose) -> float:
-    """Return how long a slow glide from ``pose`` back to rest takes, or 0.0 when it is already there."""
-    head, antennas, body_yaw = pose
+def _settle_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
+    """Return how long a slow glide from ``pose`` back to rest takes, or 0.0 when it is already there.
+
+    Rest faces ``home_body_yaw``: the head is measured relative to the body turned that way.
+    """
+    head = turn_about_vertical(pose[0], -home_body_yaw)
+    antennas = pose[1]
+    body_yaw = pose[2] - home_body_yaw
     head_degrees = float(np.degrees(np.arccos(np.clip((np.trace(head[:3, :3]) - 1.0) / 2.0, -1.0, 1.0))))
     head_mm = float(np.linalg.norm(head[:3, 3])) * 1000.0
     antenna_degrees = float(np.degrees(np.max(np.abs(np.asarray(antennas) - np.asarray(REST_ANTENNAS)))))
@@ -172,13 +209,14 @@ def _settle_seconds(pose: FullBodyPose) -> float:
 class SettleMove(Move):  # type: ignore
     """Glide from a held pose back to rest, starting and stopping gently, while the robot listens."""
 
-    def __init__(self, start: FullBodyPose) -> None:
-        """Glide from ``start`` to the rest pose; the duration grows with the distance (see ``_settle_seconds``)."""
+    def __init__(self, start: FullBodyPose, home_body_yaw: float = 0.0) -> None:
+        """Glide from ``start`` to the rest pose facing ``home_body_yaw``; the duration grows with the distance."""
         self._start_head = np.asarray(start[0], dtype=np.float64).copy()
         self._start_antennas = np.asarray(start[1], dtype=np.float64)
         self._start_body_yaw = float(start[2])
-        self._rest_head = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
-        self._duration = _settle_seconds(start)
+        self._home_body_yaw = float(home_body_yaw)
+        self._rest_head = turn_about_vertical(create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), self._home_body_yaw)
+        self._duration = _settle_seconds(start, self._home_body_yaw)
 
     @property
     def duration(self) -> float:
@@ -190,7 +228,7 @@ class SettleMove(Move):  # type: ignore
         eased = _minimum_jerk(t / self._duration) if self._duration > 0 else 1.0
         head = linear_pose_interpolation(self._start_head, self._rest_head, eased)
         antennas = (1.0 - eased) * self._start_antennas + eased * np.asarray(REST_ANTENNAS)
-        return head, antennas, (1.0 - eased) * self._start_body_yaw
+        return head, antennas, (1.0 - eased) * self._start_body_yaw + eased * self._home_body_yaw
 
 
 def clone_full_body_pose(pose: FullBodyPose) -> FullBodyPose:
@@ -276,6 +314,8 @@ class MovementManager:
         self.move_queue: deque[Move] = deque()
         self._gesture: Move | None = None
         self._blend: tuple[Move, FullBodyPose] | None = None
+        # Direction the body rests facing; recorded moves play turned by it (see the module docstring).
+        self._body_home_yaw = 0.0
 
         # Configuration
         self.idle_inactivity_delay = 0.3  # seconds
@@ -307,6 +347,14 @@ class MovementManager:
         self._status_lock = threading.Lock()
         self._freq_stats = LoopFrequencyStats()
         self._freq_snapshot = LoopFrequencyStats()
+
+    @property
+    def body_home_yaw(self) -> float:
+        """Direction the body rests facing, in radians (0.0 is front, positive is left).
+
+        Set by the last ``GotoQueueMove`` to start, so tools can turn the head or body relative to it.
+        """
+        return self._body_home_yaw
 
     def queue_move(self, move: Move) -> None:
         """Queue a primary move to run after the currently executing one.
@@ -423,6 +471,9 @@ class MovementManager:
                 self.state.update_activity()
             self._gesture = None
         elif command == "clear_queue":
+            if isinstance(self.state.current_move, GotoQueueMove) and self.state.last_primary_pose is not None:
+                # A goto cut off mid-turn leaves the body facing where it stopped.
+                self._body_home_yaw = float(np.clip(self.state.last_primary_pose[2], -MAX_BODY_YAW, MAX_BODY_YAW))
             self.move_queue.clear()
             self.state.current_move = None
             self.state.move_start_time = None
@@ -514,6 +565,8 @@ class MovementManager:
                 move = self.move_queue.popleft()
                 self.state.current_move = move
                 self.state.move_start_time = current_time
+                if isinstance(move, GotoQueueMove):
+                    self._body_home_yaw = float(np.clip(move.target_body_yaw, -MAX_BODY_YAW, MAX_BODY_YAW))
                 if isinstance(move, (BreathingMove, SettleMove)) or self.state.last_primary_pose is None:
                     self._blend = None
                 else:
@@ -541,10 +594,18 @@ class MovementManager:
                     self._breathing_active = True
                     self.state.update_activity()
 
+                    home = self._body_home_yaw
+                    start_body_yaw = (
+                        self.state.last_primary_pose[2] if self.state.last_primary_pose is not None else home
+                    )
                     breathing_move = BreathingMove(
                         interpolation_start_pose=current_head_pose,
                         interpolation_start_antennas=current_antennas,
-                        interpolation_duration=1.0,
+                        interpolation_duration=max(
+                            1.0, abs(float(np.degrees(start_body_yaw - home))) / BREATHING_BODY_DEG_PER_S
+                        ),
+                        body_yaw=home,
+                        interpolation_start_body_yaw=start_body_yaw,
                     )
                     self.move_queue.append(breathing_move)
                     logger.debug("Started breathing after %.1fs of inactivity", idle_for)
@@ -577,6 +638,10 @@ class MovementManager:
 
             antennas_tuple = (float(antennas[0]), float(antennas[1]))
             head_copy = head.copy()
+            if self._plays_toward_home(self.state.current_move):
+                # Recorded moves are authored facing front: play them facing where the body rests.
+                head_copy = turn_about_vertical(head_copy, self._body_home_yaw)
+                body_yaw = float(np.clip(body_yaw + self._body_home_yaw, -MAX_BODY_YAW, MAX_BODY_YAW))
             primary_full_body_pose = (
                 head_copy,
                 antennas_tuple,
@@ -606,16 +671,24 @@ class MovementManager:
             if move is None:
                 head_pose = self._track_anchor.copy()
             elif isinstance(move, EmotionQueueMove):
-                head_pose = compose_world_offset(self._track_anchor, head_pose)
+                # The anchor already faces the user: overlay the emotion as authored, not turned toward home.
+                head_pose = compose_world_offset(
+                    self._track_anchor, turn_about_vertical(head_pose, -self._body_home_yaw)
+                )
             primary_full_body_pose = (head_pose, antennas, body_yaw)
 
         return primary_full_body_pose
+
+    @staticmethod
+    def _plays_toward_home(move: Move | None) -> bool:
+        """Return True for moves authored facing front, which play turned toward the body's home direction."""
+        return isinstance(move, (EmotionQueueMove, DanceQueueMove))
 
     def _manage_listening_settle(self, current_time: float) -> None:
         """While listening with nothing playing, glide a pose left away from rest back to it, slowly."""
         if not self._is_listening or self.state.current_move is not None or self.move_queue:
             return
-        settle = SettleMove(self._last_commanded_pose)
+        settle = SettleMove(self._last_commanded_pose, self._body_home_yaw)
         if settle.duration > 0:
             self.state.current_move = settle
             self.state.move_start_time = current_time

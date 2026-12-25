@@ -9,6 +9,7 @@ import pytest
 from reachy_mini.utils import create_head_pose
 from reachy_mini.utils.interpolation import compose_world_offset
 from reachy_mini_conversation_app.moves import (
+    MAX_BODY_YAW,
     REST_ANTENNAS,
     MOVE_BLEND_SECONDS,
     SETTLE_MAX_SECONDS,
@@ -17,6 +18,7 @@ from reachy_mini_conversation_app.moves import (
     BreathingMove,
     MovementManager,
     LoopFrequencyStats,
+    turn_about_vertical,
     clone_full_body_pose,
 )
 from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove, EmotionQueueMove
@@ -328,3 +330,125 @@ def test_a_new_move_starts_from_the_pose_the_robot_holds() -> None:
     assert np.allclose(head, target)
     assert antennas == pytest.approx((0.0, 0.0))
     assert body_yaw == pytest.approx(0.0)
+
+
+def _rest_facing(yaw: float) -> np.ndarray:
+    return turn_about_vertical(create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), yaw)
+
+
+def test_turn_about_vertical_carries_the_head_round_with_the_body() -> None:
+    """Turning a pose adds to its yaw and keeps its tilt."""
+    tilted = create_head_pose(0, 0, 0, 0, 10, 20, degrees=True)
+    np.testing.assert_allclose(
+        turn_about_vertical(tilted, np.deg2rad(30)), create_head_pose(0, 0, 0, 0, 10, 50, degrees=True), atol=1e-9
+    )
+    np.testing.assert_allclose(turn_about_vertical(tilted, 0.0), tilted, atol=1e-12)
+
+
+def test_breathing_glides_the_body_home_then_breathes_facing_it() -> None:
+    """Breathing brings the body from where it is to its home direction, and the head faces that way."""
+    move = BreathingMove(
+        interpolation_start_pose=_rest_facing(0.2),
+        interpolation_start_antennas=REST_ANTENNAS,
+        interpolation_duration=1.0,
+        body_yaw=0.6,
+        interpolation_start_body_yaw=0.2,
+    )
+    assert move.evaluate(0.0)[2] == pytest.approx(0.2)
+    assert move.evaluate(0.5)[2] == pytest.approx(0.4)
+    head, _, body_yaw = move.evaluate(5.0)
+    assert body_yaw == pytest.approx(0.6)
+    np.testing.assert_allclose(head[:3, :3], _rest_facing(0.6)[:3, :3], atol=1e-9)
+
+
+def test_settle_rests_facing_the_body_home() -> None:
+    """While listening, the head settles to rest relative to the turned body, and the body stays turned."""
+    home = np.deg2rad(90.0)
+    tilted = (turn_about_vertical(create_head_pose(0, 0, 0, 0, 12, 0, degrees=True), home), REST_ANTENNAS, home)
+    settle = SettleMove(tilted, home)
+    assert settle.duration > 0
+    head, _, body_yaw = settle.evaluate(settle.duration)
+    np.testing.assert_allclose(head, _rest_facing(home), atol=1e-9)
+    assert body_yaw == pytest.approx(home)
+    assert settle.evaluate(0.0)[2] == pytest.approx(home)
+    # Already at rest facing home: nothing to settle, however far from front.
+    assert SettleMove((_rest_facing(home), REST_ANTENNAS, home), home).duration == 0.0
+
+
+def test_listening_settle_keeps_the_body_turned() -> None:
+    """The manager's settle glides toward the body's home direction, not back to front."""
+    manager = MovementManager(MagicMock())
+    now = manager._now()
+    manager._body_home_yaw = 1.0
+    manager._last_commanded_pose = (turn_about_vertical(_tilted_pose(20.0)[0], 1.0), REST_ANTENNAS, 1.0)
+    manager._handle_command("set_listening", True, now)
+    manager._update_primary_motion(now)
+    settle = manager.state.current_move
+    assert isinstance(settle, SettleMove)
+    _, _, body_yaw = manager._get_primary_pose(now + settle.duration)
+    assert body_yaw == pytest.approx(1.0)
+
+
+def test_a_goto_move_sets_the_body_home_and_breathing_keeps_it() -> None:
+    """A goto turning the body becomes its home: breathing afterwards holds the turn instead of undoing it."""
+    robot = MagicMock()
+    robot.get_current_joint_positions.return_value = ([1.0, 0, 0, 0, 0, 0, 0], REST_ANTENNAS)
+    robot.get_current_head_pose.return_value = _rest_facing(1.0)
+    manager = MovementManager(robot)
+    turn = GotoQueueMove(target_head_pose=_rest_facing(1.0), target_body_yaw=1.0, start_body_yaw=0.0, duration=1.0)
+    manager.move_queue.append(turn)
+    start = manager._now()
+    manager._manage_move_queue(start)
+    assert manager.body_home_yaw == pytest.approx(1.0)
+    assert manager._get_primary_pose(start + 1.0)[2] == pytest.approx(1.0)
+
+    manager._manage_move_queue(start + 1.1)
+    assert manager.state.current_move is None
+    manager._manage_breathing(start + 5.0)
+    breathing = manager.move_queue[0]
+    assert isinstance(breathing, BreathingMove)
+    assert breathing.body_yaw == pytest.approx(1.0)
+    assert breathing.evaluate(0.0)[2] == pytest.approx(1.0)
+
+
+def test_clearing_a_goto_mid_turn_leaves_the_body_home_where_it_stopped() -> None:
+    """Stopping a turn halfway makes the body rest where it stopped, rather than finishing the turn later."""
+    manager = MovementManager(MagicMock())
+    turn = GotoQueueMove(target_head_pose=_rest_facing(1.0), target_body_yaw=1.0, start_body_yaw=0.0, duration=1.0)
+    manager.move_queue.append(turn)
+    start = manager._now()
+    manager._manage_move_queue(start)
+    manager._blend = None
+    manager._get_primary_pose(start + 0.5)
+    manager._handle_command("clear_queue", None, start + 0.5)
+    assert manager.body_home_yaw == pytest.approx(0.5)
+
+
+def test_recorded_moves_play_facing_the_body_home() -> None:
+    """Emotions play turned toward the body's home direction, within the body's limit; the anchor is unaffected."""
+    manager = MovementManager(MagicMock())
+    emotion_head = create_head_pose(0, 0, 0, 0, 10, 15, degrees=True)
+    recorded = MagicMock()
+    recorded.get.return_value = _FakeMove(emotion_head)
+    manager.state.current_move = EmotionQueueMove("happy", recorded)
+    manager.state.move_start_time = manager._now()
+
+    manager._body_home_yaw = 1.0
+    head, _, body_yaw = manager._get_primary_pose(manager._now())
+    np.testing.assert_allclose(head, turn_about_vertical(emotion_head, 1.0), atol=1e-9)
+    assert body_yaw == pytest.approx(1.0)
+
+    manager._body_home_yaw = MAX_BODY_YAW
+    recorded.get.return_value = _FakeMove(emotion_head)
+    fake = _FakeMove(emotion_head)
+    fake.evaluate = lambda t: (emotion_head, np.array([0.0, 0.0]), 0.3)  # type: ignore[method-assign]
+    recorded.get.return_value = fake
+    manager.state.current_move = EmotionQueueMove("happy", recorded)
+    assert manager._get_primary_pose(manager._now())[2] == pytest.approx(MAX_BODY_YAW)
+
+    # Following a face, the emotion is overlaid on the anchor as authored.
+    manager._body_home_yaw = 1.0
+    anchor = create_head_pose(0, 0, 0, 0, 0, 20, degrees=True)
+    manager._track_anchor = anchor
+    head, _, _ = manager._get_primary_pose(manager._now())
+    np.testing.assert_allclose(head, compose_world_offset(anchor, emotion_head), atol=1e-9)

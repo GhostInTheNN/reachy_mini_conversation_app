@@ -1,7 +1,9 @@
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
+from reachy_mini.utils import create_head_pose
 from reachy_mini_conversation_app.tools.move_head import MoveHead
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
@@ -13,7 +15,9 @@ def _deps() -> ToolDependencies:
     # head_joints[0]. Distinct values below (0.05 vs 0.1/0.2) so a test can tell which
     # tuple start_body_yaw actually came from.
     reachy_mini.get_current_joint_positions.return_value = ([0.05, 0, 0, 0, 0, 0, 0], (0.1, 0.2))
-    return ToolDependencies(reachy_mini=reachy_mini, movement_manager=MagicMock())
+    movement_manager = MagicMock()
+    movement_manager.body_home_yaw = 0.0
+    return ToolDependencies(reachy_mini=reachy_mini, movement_manager=movement_manager)
 
 
 @pytest.mark.asyncio
@@ -51,3 +55,16 @@ async def test_move_head_reports_robot_failure() -> None:
     result = await MoveHead()(deps, direction="up")
     assert "error" in result
     assert "RuntimeError" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_move_head_keeps_the_body_turned() -> None:
+    """Looking around keeps the body facing where it was turned, and looks relative to it."""
+    deps = _deps()
+    deps.movement_manager.body_home_yaw = np.deg2rad(90.0)
+    await MoveHead()(deps, direction="left")
+    queued_move = deps.movement_manager.queue_move.call_args.args[0]
+    assert queued_move.target_body_yaw == pytest.approx(np.deg2rad(90.0))
+    np.testing.assert_allclose(
+        queued_move.target_head_pose, create_head_pose(0, 0, 0, 0, 0, 130, degrees=True), atol=1e-9
+    )
