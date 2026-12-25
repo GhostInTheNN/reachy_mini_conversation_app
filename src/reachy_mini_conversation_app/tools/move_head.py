@@ -17,8 +17,9 @@ class MoveHead(Tool):
     name = "move_head"
     moves_robot = True
     description = (
-        "Move your head in a given direction: left, right, up, down or front. "
+        "Glance in a direction: left, right, up, down or front, then relax back. "
         "Directions are relative to where your body faces; the body stays turned. "
+        "For an exact angle, a head tilt or a pose held a few seconds, use look instead. "
         "Stops following the user's face."
     )
     needs_response = False

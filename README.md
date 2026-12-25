@@ -223,7 +223,8 @@ Every bundled profile enables `head_tracking` by default; users can still disabl
 | `stop_emotion` | Clear queued emotions. | Core install only. |
 | `camera` | Capture the latest camera frame and analyze it with the selected realtime backend. | Core install only. Requires the camera (disable with `--no-camera`). |
 | `idle_do_nothing` | Explicitly remain idle during an idle turn. Not intended for normal conversation turns. | Core install only. |
-| `move_head` | Queue a head pose change (left/right/up/down/front). | Core install only. |
+| `move_head` | Glance in a direction (left/right/up/down/front), then relax back. | Core install only. |
+| `look` | Pose the head precisely: yaw (±49°), pitch (±30°) and roll (±25°) in degrees, relative to where the body faces, held about 5 s, then relaxed. The body keeps its facing. Stops face following. | Core install only. Enabled by default in the default profile. Yaw stops at the movement guard's limit for the head relative to the body, so a look never draws the body along. |
 | `turn_body` | Turn the whole body left or right (relative, default 45°), as far round as it goes, or back to front, within 90° of front; it stays turned until turned again, and the head turns with it. Turning stops face following. | Core install only. Enabled by default in the default profile. Sleep and shutdown turn the body back to front first; if the app crashes while it is turned, the daemon brings it back on its own, faster (about 110°/s at 90°). |
 | `head_tracking` | Follow the user's face with the head, or stop following. | Core install only. Requires a daemon with the `vision` extra and a camera. |
 | `go_to_sleep` | Shut down: run Reachy's sleep movement and stop the current app after an explicit request to shut down or power off. Nothing can wake it by voice afterwards. | Core install only. |

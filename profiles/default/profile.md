@@ -8,6 +8,7 @@ default_tools = [
   "camera",
   "idle_do_nothing",
   "move_head",
+  "look",
   "turn_body",
   "go_to_sleep",
   "nap",

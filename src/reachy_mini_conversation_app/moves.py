@@ -173,6 +173,15 @@ def _bound_head_yaw(head: NDArray[Any], body: float, margin: float = 0.0) -> NDA
     return head
 
 
+def bound_head_in_body(head_in_body: NDArray[Any], margin: float = float(np.deg2rad(2.0))) -> NDArray[Any]:
+    """Return a head pose relative to the body, its yaw kept ``margin`` inside ``MAX_RELATIVE_HEAD_YAW``.
+
+    The yaw is the guard's reading: a tilted head reads more yaw than it was posed with, and past the limit the
+    guard would draw the body along.
+    """
+    return _bound_head_yaw(np.asarray(head_in_body, dtype=np.float64), 0.0, margin)
+
+
 def _kinematics_keep_body(ik_body: IkBody, head: NDArray[Any], body: float) -> bool:
     """Return True if the kinematics leave the body at ``body`` for ``head``, and for it with the wobble near limits."""
     poses = [head]
@@ -401,6 +410,9 @@ class BodyGotoMove(Move):  # type: ignore
     at ``head_in_body``, a pose relative to the body, or keeps its pose relative to the body when None. Each tick
     the head is carried round with the body, so it never takes the short way round across the back while the body
     goes the other way. A body turn (``sets_home``) makes where it ends the body's new home direction.
+
+    With ``hold_seconds``, the move then holds its end pose that long, so idle breathing does not take the head
+    straight back; a move queued behind it cuts the hold short.
     """
 
     def __init__(
@@ -411,6 +423,7 @@ class BodyGotoMove(Move):  # type: ignore
         antennas: Tuple[float, float] | None = None,
         min_duration: float = 1.0,
         sets_home: bool = False,
+        hold_seconds: float = 0.0,
     ) -> None:
         """Plan the move; ``begin`` resolves it when it starts."""
         self.body_target = body_target
@@ -418,6 +431,7 @@ class BodyGotoMove(Move):  # type: ignore
         self.target_antennas = antennas
         self.min_duration = float(min_duration)
         self.sets_home = sets_home
+        self.hold_seconds = max(0.0, float(hold_seconds))
         self._duration = self.min_duration
         self._start_body_yaw: float | None = None
         self._target_body_yaw = 0.0
@@ -450,8 +464,12 @@ class BodyGotoMove(Move):  # type: ignore
 
     @property
     def duration(self) -> float:
-        """Length of the move in seconds; final once it has begun."""
-        return self._duration
+        """Length of the move in seconds, its hold included; final once it has begun."""
+        return self._duration + self.hold_seconds
+
+    def holding(self, t: float) -> bool:
+        """Return True once the move, at time t, only holds its end pose."""
+        return self.hold_seconds > 0.0 and t >= self._duration
 
     def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Evaluate the move at time t."""
@@ -964,12 +982,20 @@ class MovementManager:
 
     def _manage_move_queue(self, current_time: float) -> None:
         """Manage the primary move queue (sequential execution)."""
+        current = self.state.current_move
         if (
-            self.state.current_move is None
-            or (isinstance(self.state.current_move, SettleMove) and self.move_queue)
+            current is None
+            or (isinstance(current, SettleMove) and self.move_queue)
+            or (
+                # A pose held after a look gives way to the next move.
+                isinstance(current, BodyGotoMove)
+                and self.move_queue
+                and self.state.move_start_time is not None
+                and current.holding(current_time - self.state.move_start_time)
+            )
             or (
                 self.state.move_start_time is not None
-                and current_time - self.state.move_start_time >= self.state.current_move.duration
+                and current_time - self.state.move_start_time >= current.duration
             )
         ):
             self.state.current_move = None
