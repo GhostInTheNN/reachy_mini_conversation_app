@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 from body_rig import TICK, Rig, FakeRobot
+from numpy.typing import NDArray
 
 import reachy_mini_conversation_app.moves as moves
 from reachy_mini_conversation_app.moves import (
@@ -16,7 +17,10 @@ from reachy_mini_conversation_app.moves import (
     head_yaw,
 )
 from reachy_mini_conversation_app.tools.look import HOLD_SECONDS, Look
+from reachy_mini_conversation_app.tools.nod_yes import NodYes
 from reachy_mini_conversation_app.tools.antennas import DROOPY, PERKED, CURIOUS, MoveAntennas
+from reachy_mini_conversation_app.tools.shake_no import ShakeNo
+from reachy_mini_conversation_app.tools.move_head import MoveHead
 from reachy_mini_conversation_app.tools.turn_body import TurnBody
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 
@@ -241,3 +245,146 @@ async def test_antenna_aliases(alias: str, preset: str) -> None:
     manager = MagicMock()
     result = await MoveAntennas()(ToolDependencies(reachy_mini=MagicMock(), movement_manager=manager), preset=alias)
     assert result == {"status": f"antennas {preset}"}
+
+
+# --- nod_yes / shake_no --------------------------------------------------------------------------------------------
+
+
+def _rotation_speeds_deg(heads: list[Any]) -> NDArray[np.float64]:
+    """Return how fast the head turned between ticks, in degrees per second, by the angle between rotations."""
+    speeds = []
+    for a, b in zip(heads, heads[1:]):
+        relative = a[:3, :3].T @ b[:3, :3]
+        speeds.append(np.degrees(np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0))) / TICK)
+    return np.asarray(speeds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_deg", BODIES)
+@pytest.mark.parametrize("tool", [NodYes, ShakeNo])
+async def test_a_nod_or_shake_while_speaking_keeps_the_body(body_deg: float, tool: Any) -> None:
+    """Three swings with the speech wobble on: the body stays where it faces, within the limits."""
+    rig = Rig(FakeRobot(body_deg))
+    rig.manager.set_speaking(True)  # what the reply sends as it starts; face following is off, so it changes nothing
+    rig.robot.wobble = True
+    trace = rig.run(1.0)
+    result = await tool()(_deps(rig), count=3)
+    assert "3 times" in result["status"]
+    trace = rig.run(3.5, trace)
+    trace.assert_safe()
+    assert np.ptp(trace.degrees()) < 0.5
+    assert rig.body_deg == pytest.approx(body_deg, abs=0.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [NodYes, ShakeNo])
+async def test_a_nod_while_speaking_to_a_followed_face_stops_following_and_stays_safe(
+    monkeypatch: pytest.MonkeyPatch, tool: Any
+) -> None:
+    """Speaking pauses face following on the user (the speaking anchor); a nod then stops following and plays."""
+    monkeypatch.setattr(moves.config, "FACE_FOLLOWING_ENABLED", True)
+    rig = Rig(FakeRobot(0.0))
+    rig.robot.face_deg = 0.0
+    rig.robot.face_target_deg = 30.0
+    rig.manager.set_head_tracking(True)
+    trace = rig.run(2.0)
+    rig.manager.set_speaking(True)
+    rig.robot.wobble = True
+    trace = rig.run(0.5, trace)
+    assert rig.manager._track_anchor is not None
+    await tool()(_deps(rig))
+    trace = rig.run(3.0, trace)
+    trace.assert_safe()
+    assert [event for event, _, _ in rig.robot.tracking][-1] == "stop"
+    assert not rig.manager._head_tracking
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_deg", BODIES)
+@pytest.mark.parametrize(("tool", "axis"), [(NodYes, "pitch"), (ShakeNo, "yaw")])
+async def test_a_nod_or_shake_swings_gently_about_the_head_pose(body_deg: float, tool: Any, axis: str) -> None:
+    """After a look to the side, a nod or shake swings about that pose, under 100°/s, and returns to it."""
+    rig = Rig(FakeRobot(body_deg))
+    await Look()(_deps(rig), yaw=30, pitch=10)
+    rig.run(2.0)
+    held = rig.robot.head.copy()
+    start = len(rig.robot.heads)
+    await tool()(_deps(rig), count=2)
+    trace = rig.run(2.5)
+    trace.assert_safe()
+    seconds = 2 * (0.8 if axis == "pitch" else 1.0)
+    # The gesture cuts the look's hold short; it is checked from its first tick to its last.
+    heads = rig.robot.heads[start : start + int(round(seconds / TICK))]
+    assert _rotation_speeds_deg(heads).max() < 100.0
+    assert np.ptp(trace.degrees()) < 1e-6
+    swings = [
+        _elevation_deg(head) - _elevation_deg(held) if axis == "pitch" else np.degrees(head_yaw(head) - head_yaw(held))
+        for head in heads
+    ]
+    assert min(swings) < -5.0 and max(swings) > 5.0
+    first = swings[int(round(0.1 / TICK))]
+    assert first < 0.0 if axis == "pitch" else first > 0.0  # a nod goes down first, a shake left first
+    # It ended where it began, the look's pose; breathing relaxes the head from there.
+    np.testing.assert_allclose(heads[-1], held, atol=2e-3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_deg", [LIMIT_DEG, -LIMIT_DEG])
+async def test_a_shake_with_the_head_at_its_limit_shrinks_instead_of_drawing_the_body(body_deg: float) -> None:
+    """With the head turned 49° from the body, the shake shrinks so the head stays inside the guard's limit."""
+    rig = Rig(FakeRobot(body_deg))
+    await Look()(_deps(rig), yaw=49 if body_deg > 0 else -49)
+    rig.run(2.0)
+    await ShakeNo()(_deps(rig), count=3)
+    trace = rig.run(3.5)
+    trace.assert_safe()
+    assert np.ptp(trace.degrees()) < 1e-6
+    relative = np.degrees(np.asarray(trace.head_yaw) - np.deg2rad(body_deg))
+    assert np.abs(relative).max() <= np.degrees(MAX_RELATIVE_HEAD_YAW) + 1e-6
+
+
+@pytest.mark.asyncio
+async def test_a_nod_after_turning_left_keeps_the_turned_body() -> None:
+    """turn_body left, then a nod: the body stays turned through it."""
+    rig = Rig(FakeRobot(0.0))
+    await TurnBody()(_deps(rig), direction="left", degrees=90)
+    await NodYes()(_deps(rig))
+    trace = rig.run(8.0)
+    trace.assert_safe()
+    assert rig.body_deg == pytest.approx(LIMIT_DEG, abs=0.5)
+    assert rig.manager.body_home_yaw == pytest.approx(BODY_HOME_LIMIT)
+
+
+@pytest.mark.asyncio
+async def test_a_nod_waits_for_a_move_in_progress_and_no_speech_gesture_plays_over_it() -> None:
+    """Queued behind a glance, the nod plays after it; a speech gesture asked for meanwhile is refused."""
+    rig = Rig(FakeRobot(0.0))
+    await MoveHead()(_deps(rig), direction="left")
+    await NodYes()(_deps(rig), count=1)
+    rig.run(0.5)
+    rig.manager.play_gesture(MagicMock(duration=1.0))
+    rig.run(0.1)
+    assert rig.manager._gesture is None
+    rig.run(1.0)
+    assert getattr(rig.manager.state.current_move, "axis", None) == "pitch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "expected"), [(None, 2), (1, 1), (3, 3), (7, 3), (0, 1), (2.4, 2)])
+async def test_the_count_is_kept_between_one_and_three(value: Any, expected: int) -> None:
+    """The count defaults to 2 and is clamped to 1-3."""
+    manager = MagicMock()
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=manager)
+    kwargs = {} if value is None else {"count": value}
+    await NodYes()(deps, **kwargs)
+    assert manager.queue_move.call_args.args[0].count == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [NodYes, ShakeNo])
+async def test_a_bad_count_is_an_error(tool: Any) -> None:
+    """Nothing is queued for a count that is not a number."""
+    manager = MagicMock()
+    result = await tool()(ToolDependencies(reachy_mini=MagicMock(), movement_manager=manager), count="lots")
+    assert "error" in result
+    manager.queue_move.assert_not_called()

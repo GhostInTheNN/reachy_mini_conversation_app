@@ -115,6 +115,9 @@ SETTLE_MAX_SECONDS = 4.0
 MOVE_BLEND_SECONDS = 0.6
 # Average speed of a planned antenna step (AntennaMove), radians per second; minimum jerk peaks at 1.875 times it.
 ANTENNA_RAD_PER_S = 2.0
+# A shake keeps this far inside MAX_RELATIVE_HEAD_YAW, and a nod within this of level (HeadGestureMove).
+HEAD_GESTURE_MARGIN = float(np.deg2rad(4.0))
+HEAD_GESTURE_MAX_PITCH = float(np.deg2rad(35.0))
 
 
 def turn_about_vertical(pose: NDArray[Any], yaw: float) -> NDArray[Any]:
@@ -563,6 +566,70 @@ class AntennaMove(PlannedMove):
     def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Evaluate the move at time t."""
         return self._head.copy(), self.antennas_at(t), self._body_yaw
+
+
+class HeadGestureMove(PlannedMove):
+    """Nod (``axis`` "pitch", down first) or shake (``axis`` "yaw", left first) the head ``count`` times.
+
+    The gesture swings about the head's pose when it starts, relative to the body, which keeps its yaw; the
+    antennas hold. The swing eases in from rest and out to it: amplitude times sin(2 pi count s) times sin(pi s),
+    s from 0 to 1, so the head starts and ends still, where it was. The amplitude shrinks if need be so a shake
+    stays ``HEAD_GESTURE_MARGIN`` inside ``MAX_RELATIVE_HEAD_YAW``, and a nod within ``HEAD_GESTURE_MAX_PITCH``
+    of level.
+    """
+
+    def __init__(self, axis: str, amplitude: float, count: int, cycle_seconds: float) -> None:
+        """Plan the gesture; ``amplitude`` in radians, ``count`` swings of ``cycle_seconds`` each."""
+        if axis not in ("pitch", "yaw"):
+            raise ValueError("axis must be 'pitch' or 'yaw'")
+        self.axis = axis
+        self.amplitude = abs(float(amplitude))
+        self.count = max(1, int(count))
+        self._duration = self.count * max(0.1, float(cycle_seconds))
+        self._amplitude = self.amplitude
+        self._start_head_in_body = np.eye(4)
+        self._body_yaw = 0.0
+        self._antennas = np.asarray(REST_ANTENNAS, dtype=np.float64)
+
+    def begin(self, start: FullBodyPose, home_body_yaw: float) -> None:
+        """Swing about the pose last commanded, relative to the body, which keeps its yaw."""
+        self._body_yaw = float(start[2])
+        self._start_head_in_body = turn_about_vertical(start[0], -self._body_yaw)
+        self._antennas = np.asarray(start[1], dtype=np.float64)
+        if self.axis == "yaw":
+            room = MAX_RELATIVE_HEAD_YAW - HEAD_GESTURE_MARGIN - abs(head_yaw(self._start_head_in_body))
+        else:
+            elevation = float(np.arcsin(np.clip(self._start_head_in_body[2, 0], -1.0, 1.0)))
+            room = HEAD_GESTURE_MAX_PITCH - abs(elevation)
+        self._amplitude = float(np.clip(self.amplitude, 0.0, max(0.0, room)))
+
+    @property
+    def amplitude_used(self) -> float:
+        """The amplitude the gesture swings by, in radians, once it has begun."""
+        return self._amplitude
+
+    @property
+    def duration(self) -> float:
+        """Length of the gesture in seconds."""
+        return self._duration
+
+    def angle_at(self, t: float) -> float:
+        """Return the swing at time t, in radians."""
+        s = float(np.clip(t / self._duration, 0.0, 1.0))
+        return self._amplitude * float(np.sin(2.0 * np.pi * self.count * s) * np.sin(np.pi * s))
+
+    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+        """Evaluate the gesture at time t."""
+        angle = self.angle_at(t)
+        head = self._start_head_in_body.copy()
+        if self.axis == "pitch":
+            # About the head's own sideways axis: positive pitches the head down.
+            c, s = float(np.cos(angle)), float(np.sin(angle))
+            pitch = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+            head[:3, :3] = head[:3, :3] @ pitch
+        else:
+            head = turn_about_vertical(head, angle)
+        return turn_about_vertical(head, self._body_yaw), self._antennas.copy(), self._body_yaw
 
 
 def clone_full_body_pose(pose: FullBodyPose) -> FullBodyPose:

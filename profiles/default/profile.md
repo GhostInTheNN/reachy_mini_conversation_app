@@ -10,6 +10,8 @@ default_tools = [
   "move_head",
   "look",
   "antennas",
+  "nod_yes",
+  "shake_no",
   "turn_body",
   "go_to_sleep",
   "nap",
