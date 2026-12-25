@@ -125,6 +125,22 @@ async def test_a_look_from_one_side_to_the_other_keeps_its_pace(body_deg: float)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body_deg", BODIES)
+async def test_a_glance_across_from_a_look_to_the_other_side_keeps_its_pace(body_deg: float) -> None:
+    """move_head is paced by the whole swing too: from a look 45° right, a glance left turns 85° gently."""
+    rig = Rig(FakeRobot(body_deg))
+    await Look()(_deps(rig), yaw=-45)
+    rig.run(2.5)
+    start = len(rig.robot.heads)
+    await MoveHead()(_deps(rig), direction="left")
+    trace = rig.run(4.0)
+    trace.assert_safe()
+    speeds = _rotation_speeds_deg(rig.robot.heads[start:])
+    assert speeds.max() < 1.875 * LOOK_DEG_PER_S * 1.1
+    assert np.ptp(trace.degrees()) < 0.5
+
+
+@pytest.mark.asyncio
 async def test_look_clamps_to_its_limits_and_says_so() -> None:
     """Angles past the limits stop there; the yaw limit is the guard's limit for the head relative to the body."""
     manager = MagicMock()

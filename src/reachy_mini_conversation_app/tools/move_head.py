@@ -3,6 +3,7 @@ from typing import Any, Dict, Tuple, Literal
 
 from reachy_mini.utils import create_head_pose
 from reachy_mini_conversation_app.moves import BodyGotoMove
+from reachy_mini_conversation_app.tools.look import LOOK_DEG_PER_S
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 
@@ -63,6 +64,8 @@ class MoveHead(Tool):
                 head_in_body=create_head_pose(*deltas, degrees=True),
                 antennas=(0, 0),  # Reset antennas to default
                 min_duration=deps.motion_duration_s,
+                # Paced by how far the head turns from where it is (a glance from one side to the other is longer).
+                head_deg_per_s=LOOK_DEG_PER_S,
             )
 
             movement_manager.queue_move(goto_move)
