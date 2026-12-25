@@ -130,6 +130,7 @@ def run(
         resolve_app_timeout_minutes,
         refresh_runtime_config_from_env,
     )
+    from reachy_mini_conversation_app.napping import NapController
     from reachy_mini_conversation_app.settings_store import load_settings_into_runtime
     from reachy_mini_conversation_app.startup_settings import load_startup_settings_into_runtime
 
@@ -194,10 +195,12 @@ def run(
     app_lifecycle.wake_up_if_sleeping(robot, logger)
 
     movement_manager = MovementManager(current_robot=robot)
+    nap_controller = NapController(robot, movement_manager)
 
     deps = ToolDependencies(
         reachy_mini=robot,
         movement_manager=movement_manager,
+        nap=nap_controller,
         instance_path=instance_path,
         # --no-camera is a hard off; otherwise the persisted vision.* switch decides.
         camera_enabled=not args.no_camera and config.CAMERA_ENABLED,
@@ -285,6 +288,8 @@ def run(
             except Exception as e:
                 logger.debug("Error disabling wobbling before sleep: %s", e)
 
+            # No nap or wake from here on. A napping robot is already parked and in the sleep pose.
+            nap_controller.close()
             # The sleep move takes the body to front quickly: park a turned body at front first, at a safe speed,
             # and stop the movement loop. If the body cannot be brought to front, don't run the sleep move.
             try:
@@ -294,7 +299,9 @@ def run(
                 movement_manager.stop(reset_to_neutral=False)
                 body_parked = False
 
-            if not body_parked:
+            if nap_controller.napping:
+                logger.info("Already napping in the sleep pose; not running the sleep move again.")
+            elif not body_parked:
                 sleep_error = "the body could not be turned back to front, so the sleep move was skipped"
                 logger.error("Not moving to the sleep pose: %s", sleep_error)
             else:
@@ -394,7 +401,8 @@ def run(
         # already in the sleep pose; on a plain stop it stays awake and
         # the daemon returns it to neutral once the process exits. That
         # return is quick, so a turned body is parked at front first, at a
-        # safe speed (a no-op once go_to_sleep has stopped the loop).
+        # safe speed (a no-op once go_to_sleep or a nap has stopped the loop).
+        nap_controller.close()
         try:
             movement_manager.park_body_at_front()
         except Exception as e:

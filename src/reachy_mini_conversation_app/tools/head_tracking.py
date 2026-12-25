@@ -12,6 +12,7 @@ class HeadTracking(Tool):
     """Enable or disable following the user's face with the head."""
 
     name = "head_tracking"
+    moves_robot = True
     description = (
         "Enable or disable following the user's face with the head. "
         "Use when asked to follow, keep looking at, or stop following the user. "

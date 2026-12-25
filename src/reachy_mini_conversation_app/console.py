@@ -760,7 +760,12 @@ class LocalStream:
                     sent_ms = int(min(preroll_ms, MUTED_PREROLL_MAX_S * 1000))
                     # Set before unmuting, so the record loop never sees "unmuted" without it.
                     self._preroll_from = time.monotonic() - sent_ms / 1000
-                self._mic_muted = muted
+                was_muted, self._mic_muted = self._mic_muted, muted
+                if was_muted and not muted:
+                    # A wakeword service unmutes on its wakeword: a napping robot gets up while the user speaks.
+                    nap = self._tool_deps.nap if self._tool_deps is not None else None
+                    if nap is not None:
+                        nap.wake_in_background("the microphone was unmuted")
                 if "preroll_ms" in params:
                     reply["preroll_ms"] = sent_ms  # its presence tells the caller this is supported
                 logger.info(

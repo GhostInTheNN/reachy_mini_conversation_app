@@ -48,6 +48,7 @@ class TurnBody(Tool):
     """
 
     name = "turn_body"
+    moves_robot = True
     description = (
         "Rotate your whole body on your base. Turns are relative to where your body faces now: "
         "'left'/'right' turn by `degrees` (default 45; use 90 to face something at your side), so two "

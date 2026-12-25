@@ -14,6 +14,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from reachy_mini.utils import create_head_pose
+from reachy_mini.reachy_mini import SLEEP_HEAD_POSE, INIT_ANTENNAS_JOINT_POSITIONS, SLEEP_ANTENNAS_JOINT_POSITIONS
 from reachy_mini.utils.interpolation import compose_world_offset, linear_pose_interpolation
 from reachy_mini.kinematics.analytical_kinematics import AnalyticalKinematics
 from reachy_mini_conversation_app.moves import (
@@ -47,6 +48,8 @@ class FakeRobot:
         self.antennas: tuple[float, float] = REST_ANTENNAS
         self.tracking: list[tuple[str, float, float]] = []  # (event, weight, body yaw then)
         self.ik_bodies: list[float] = []
+        self.heads: list[NDArray[np.float64]] = []  # the head each tick, as the robot holds it
+        self.calls: list[str] = []  # sleep, wake-up and wobble calls, in order
         self.command_times: list[float] = []
         self.goto_calls: list[dict[str, Any]] = []
         # The daemon's face following
@@ -93,6 +96,7 @@ class FakeRobot:
         self.head = pose
         self.body_yaw = float(_KINEMATICS.ik(pose, body_yaw=float(body_yaw))[0])
         self.ik_bodies.append(self.body_yaw)
+        self.heads.append(self.head.copy())
         self.command_times.append(time.monotonic())
 
     def get_current_head_pose(self) -> NDArray[np.float64]:
@@ -129,6 +133,28 @@ class FakeRobot:
         self.goto_calls.append({"duration": duration, "body_yaw": body_yaw})
         self.head = np.asarray(head, dtype=np.float64)
         self.body_yaw = float(body_yaw)
+
+    def goto_sleep(self) -> None:
+        """End in the SDK's sleep pose; its gotos leave the body yaw at front."""
+        self.calls.append("goto_sleep")
+        self.head = np.asarray(SLEEP_HEAD_POSE, dtype=np.float64).copy()
+        self.antennas = (float(SLEEP_ANTENNAS_JOINT_POSITIONS[0]), float(SLEEP_ANTENNAS_JOINT_POSITIONS[1]))
+        self.body_yaw = 0.0
+
+    def wake_up(self) -> None:
+        """End in the SDK's initial pose; its gotos leave the body yaw at front."""
+        self.calls.append("wake_up")
+        self.head = np.eye(4)
+        self.antennas = (float(INIT_ANTENNAS_JOINT_POSITIONS[0]), float(INIT_ANTENNAS_JOINT_POSITIONS[1]))
+        self.body_yaw = 0.0
+
+    def enable_wobbling(self) -> None:
+        """Record the speech wobble being turned on."""
+        self.calls.append("enable_wobbling")
+
+    def disable_wobbling(self) -> None:
+        """Record the speech wobble being turned off."""
+        self.calls.append("disable_wobbling")
 
 
 def assert_safe_bodies(bodies: list[float], max_step: float = MAX_BODY_YAW_SPEED * TICK) -> None:

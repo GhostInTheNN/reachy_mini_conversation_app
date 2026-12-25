@@ -123,6 +123,22 @@ def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
     assert LocalStream(MagicMock(), robot)._mic_muted is False
 
 
+def test_unmuting_the_mic_wakes_a_napping_robot() -> None:
+    """A wakeword service unmutes on its wakeword: that gets a napping robot up; muting or a no-op does not."""
+    app = FastAPI()
+    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
+    nap = MagicMock()
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), nap=nap)
+    stream = LocalStream(MagicMock(), robot, settings_app=app, tool_deps=deps)
+    stream._init_settings_ui_if_needed()
+
+    _rpc_call(app, "conversation.mic", {"muted": False})
+    _rpc_call(app, "conversation.mic", {"muted": True})
+    nap.wake_in_background.assert_not_called()
+    _rpc_call(app, "conversation.mic", {"muted": False})
+    nap.wake_in_background.assert_called_once()
+
+
 def test_rest_api_is_removed_in_favor_of_rpc() -> None:
     """The /api/v1 REST + SSE surface is gone; control is JSON-RPC over /rpc."""
     app = FastAPI()

@@ -24,6 +24,7 @@ class SweepLook(Tool):
     """Sweep the head left and right, then return it to center."""
 
     name = "sweep_look"
+    moves_robot = True
     description = (
         "Sweep head from left to right while rotating the body, pausing at each extreme, then return to center. "
         "Stops following the user's face."

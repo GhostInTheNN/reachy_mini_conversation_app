@@ -230,6 +230,7 @@ class PlayEmotion(Tool):
     """Play a pre-recorded emotion."""
 
     name = "play_emotion"
+    moves_robot = True
     description = "Play a robot emotion matching a requested emotional intent."
     needs_response = False
     parameters_schema = {

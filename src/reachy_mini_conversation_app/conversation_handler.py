@@ -123,6 +123,7 @@ class ConversationHandler(AsyncStreamHandler, ABC):
             idle_duration > self.IDLE_BEHAVIOR_THRESHOLD_S
             and idle_behavior_duration > self.IDLE_BEHAVIOR_THRESHOLD_S
             and self._idle_behavior_ready()
+            and not (self.deps.nap is not None and self.deps.nap.napping)
             and self.deps.movement_manager.is_idle()
         ):
             try:

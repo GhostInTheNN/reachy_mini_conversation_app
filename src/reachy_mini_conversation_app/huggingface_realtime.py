@@ -88,6 +88,10 @@ _GESTURE_LOAD_MARGIN_S: Final[float] = 0.5
 _GESTURE_LOAD_POLL_S: Final[float] = 0.25
 # A gesture that follows another starts this long after it, so the movement loop has let the first one go.
 _GESTURE_GAP_S: Final[float] = 0.15
+# A user turn waits this long at most for the robot to get up from a nap (the wake-up move takes about 2.5 s).
+_NAP_WAKE_TIMEOUT_S: Final[float] = 8.0
+# Speech starts remembered per user item, to tell the turn that asked for a nap from the next one.
+_SPEECH_STARTS_KEPT: Final[int] = 16
 # Server-measured stage timings the speech-to-speech backend attaches to response.done.
 _TURN_LATENCY_METADATA_KEY: Final[str] = "speech_to_speech.turn_latency"
 # speech-to-speech's tool follow-up protocol: a response.create naming the call ids whose
@@ -374,6 +378,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_had_reaction = False  # the user's latest turn got a gesture of its own
         self._reply_audio_ends_at = 0.0
         self._tool_call_response_id: str | None = None
+        # When each recent user item's speech started (time.monotonic()), by item id.
+        self._speech_started_at: dict[str, float] = {}
 
         self._nfc_retry_task: asyncio.Task[None] | None = None
         self._nfc_watchdog_task: asyncio.Task[None] | None = None
@@ -1084,6 +1090,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             raise ValueError("say: empty text")
         if not self.connection:
             raise RuntimeError("say: no active session")
+        # A typed turn speaks to a napping robot like a spoken one: it gets up, then answers.
+        await self._wake_from_nap("typed turn")
+        if not self.connection:
+            raise RuntimeError("say: no active session")
         await self.connection.conversation.item.create(
             item={
                 "type": "message",
@@ -1093,6 +1103,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         self._mark_activity("say")
         await self._safe_response_create()
+
+    async def _wake_from_nap(self, reason: str) -> None:
+        """Get a napping robot up before it answers; waits at most ``_NAP_WAKE_TIMEOUT_S``."""
+        nap = self.deps.nap
+        if nap is None or not nap.napping:
+            return
+        logger.info("Waking from a nap before answering: %s", reason)
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(nap.wake), timeout=_NAP_WAKE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("Still getting up after %.0f s; answering anyway", _NAP_WAKE_TIMEOUT_S)
+            return
+        if "error" in result:
+            logger.warning("Could not wake from the nap: %s", result["error"])
 
     async def _send_startup_greeting_prompt(self) -> None:
         """Prompt the model to open the conversation once the session is ready."""
@@ -1702,6 +1726,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     logger.debug("Realtime event: %s", event.type)
                     if event.type == "input_audio_buffer.speech_started":
                         self._mark_activity("user_speech_started")
+                        speech_item_id = getattr(event, "item_id", None)
+                        if isinstance(speech_item_id, str):
+                            if len(self._speech_started_at) >= _SPEECH_STARTS_KEPT:
+                                self._speech_started_at.pop(next(iter(self._speech_started_at)))
+                            self._speech_started_at[speech_item_id] = time.monotonic()
                         self._cancel_parked_followup_safety_net()
                         self._turn_user_done_at = None
                         self._turn_response_created_at = None
@@ -1828,6 +1857,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._emit_transcript("user", transcript, True)
                         self._turn_had_reaction = False
                         self._play_gesture(transcript, "react")
+
+                        # Spoken to while napping: get up, then answer. Events wait meanwhile, so the reply plays
+                        # once the robot is up. The turn that asked for the nap can arrive here after the nap
+                        # began: it does not count.
+                        speech_started_at = self._speech_started_at.pop(getattr(event, "item_id", ""), None)
+                        nap = self.deps.nap
+                        if nap is not None and nap.napping and not nap.spoken_before_nap(speech_started_at):
+                            await self._wake_from_nap("the user spoke")
 
                     if event.type == "response.output_audio_transcript.delta":
                         # A reply that moves the robot through a tool gets no gesture on top.

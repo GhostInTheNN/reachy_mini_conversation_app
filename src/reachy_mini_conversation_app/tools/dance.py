@@ -38,6 +38,7 @@ class Dance(Tool):
     """Play a named or random dance move once (or repeat). Non-blocking."""
 
     name = "dance"
+    moves_robot = True
     description = "Play a named or random dance move once (or repeat). Non-blocking."
     needs_response = False
     parameters_schema = {

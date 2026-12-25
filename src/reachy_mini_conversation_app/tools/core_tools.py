@@ -44,6 +44,8 @@ class ToolDependencies:
     camera_enabled: bool = False
     motion_duration_s: float = 1.0
     go_to_sleep: Callable[[], dict[str, Any]] | None = None
+    # NapController from napping.py: naps keep the app running. None where the runtime cannot nap.
+    nap: Any | None = None
     # NFC accessory reader (injected at runtime by console.py)
     nfc_client: Any | None = None  # NfcDaemonClient
     blank_tag_present: bool = False  # True while a blank NFC tag is on the reader
@@ -70,10 +72,12 @@ class Tool(abc.ABC):
 
     Tools may override:
       - needs_response: bool = True  # set False to skip the spoken follow-up after this tool runs
+      - moves_robot: bool = False  # set True for tools that move the robot: they wake it from a nap first
     """
 
     _auto_register: ClassVar[bool] = True
     needs_response: ClassVar[bool] = True
+    moves_robot: ClassVar[bool] = False
 
     name: str
     description: str
@@ -522,6 +526,12 @@ async def _dispatch_tool_call(tool_name: str, args: Dict[str, Any], deps: ToolDe
     if not tool:
         return {"error": f"unknown tool: {tool_name}"}
     try:
+        if tool.moves_robot and deps.nap is not None and deps.nap.napping:
+            # A napping robot gets up before it moves: the movement loop is stopped while it naps.
+            logger.info("Waking from a nap for %s", tool_name)
+            woke = await asyncio.to_thread(deps.nap.wake)
+            if "error" in woke:
+                return {"error": f"I'm napping and could not wake up for {tool_name}: {woke['error']}"}
         return await tool(deps, **args)
     except asyncio.CancelledError:
         logger.info("Tool cancelled: %s", tool_name)

@@ -13,8 +13,10 @@ class GoToSleep(Tool):
 
     name = "go_to_sleep"
     description = (
-        "Use when you are sure the user wants Reachy to go to sleep, stop the current app, shut down this app, "
-        "or end the conversation. Do not use for idle turns, sleepy emotions, silence, or ambiguous requests."
+        "Shut down: go to sleep and stop this app, so nobody can wake you by voice until the app is started again. "
+        "Use it only when the user clearly wants you off: 'shut down', 'power off', 'turn yourself off', 'stop the "
+        "app'. For 'take a nap', 'rest' or a plain 'go to sleep', use nap instead, which keeps listening. Do not "
+        "use for idle turns, sleepy emotions, silence, or ambiguous requests."
     )
     needs_response = False
     parameters_schema = {

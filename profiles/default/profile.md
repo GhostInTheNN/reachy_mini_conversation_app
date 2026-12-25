@@ -10,6 +10,8 @@ default_tools = [
   "move_head",
   "turn_body",
   "go_to_sleep",
+  "nap",
+  "wake_up",
   "sweep_look",
   "remember",
   "forget",

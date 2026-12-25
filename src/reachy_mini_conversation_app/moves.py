@@ -1292,6 +1292,14 @@ class MovementManager:
             if time.monotonic() >= deadline:
                 raise RuntimeError("The robot reported no usable pose; not starting the movement loop")
             time.sleep(0.1)
+        # Started again after a stop (a nap): nothing left over from before plays.
+        self.move_queue.clear()
+        self.state.current_move = None
+        self.state.move_start_time = None
+        self.state.last_activity_time = self._now()
+        self._breathing_active = False
+        self._blend = None
+        self._gesture = None
         with self._plan_lock:
             self._parking = False
         self._stop_event.clear()
@@ -1359,6 +1367,11 @@ class MovementManager:
                 self.current_robot.stop_head_tracking()
             except Exception as e:
                 logger.warning("Failed to stop head tracking: %s", e)
+        # A later start() begins with face following off, as the daemon now has it.
+        self._head_tracking = False
+        self._tracking_deferred = False
+        self._track_anchor = None
+        self._is_speaking = False
 
         if not reset_to_neutral:
             return

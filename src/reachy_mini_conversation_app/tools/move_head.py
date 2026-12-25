@@ -15,6 +15,7 @@ class MoveHead(Tool):
     """Move head in a given direction."""
 
     name = "move_head"
+    moves_robot = True
     description = (
         "Move your head in a given direction: left, right, up, down or front. "
         "Directions are relative to where your body faces; the body stays turned. "

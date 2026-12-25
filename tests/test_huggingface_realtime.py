@@ -2973,3 +2973,89 @@ async def test_refresh_tools_pushes_the_current_tool_list_to_the_live_session(mo
     session = handler.connection.session.update.await_args.kwargs["session"]
     assert [tool["name"] for tool in session["tools"]] == ["create_accessory_personality"]
     assert "instructions" not in session
+
+
+# --- naps ----------------------------------------------------------------------------------------------------------
+
+
+def _napping(handler: HuggingFaceRealtimeHandler, began_at: float) -> MagicMock:
+    """Give the handler a napping robot whose nap began at ``began_at``; waking ends the nap."""
+    nap = MagicMock()
+    nap.napping = True
+    nap.spoken_before_nap.side_effect = lambda started: started is not None and started < began_at
+
+    def wake() -> dict[str, str]:
+        nap.napping = False
+        return {"status": "awake"}
+
+    nap.wake.side_effect = wake
+    handler.deps.nap = nap
+    return nap
+
+
+@pytest.mark.asyncio
+async def test_a_user_turn_wakes_a_napping_robot(monkeypatch: Any) -> None:
+    """Speaking to a napping robot gets it up before the reply."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("input_audio_buffer.speech_started", item_id="u2"),
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="hey", item_id="u2"),
+        ),
+    )
+    nap = _napping(handler, began_at=time.monotonic())
+
+    await handler._run_realtime_session()
+
+    nap.wake.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_the_turn_that_asked_for_the_nap_does_not_wake_it(monkeypatch: Any) -> None:
+    """A transcript of speech that began before the nap, or an empty one, leaves the robot napping."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="take a nap", item_id="u1"),
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="  ", item_id="u3"),
+        ),
+    )
+    handler._speech_started_at["u1"] = time.monotonic()
+    nap = _napping(handler, began_at=time.monotonic() + 1.0)
+
+    await handler._run_realtime_session()
+
+    nap.wake.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_typed_turn_wakes_a_napping_robot_before_it_is_sent() -> None:
+    """conversation.say gets the robot up, then sends the turn."""
+    handler = _plain_handler()
+    order: list[str] = []
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock(side_effect=lambda **_kw: order.append("turn"))
+    nap = _napping(handler, began_at=time.monotonic())
+    nap.wake.side_effect = lambda: order.append("wake") or {"status": "awake"}
+
+    await handler.say("are you there?")
+
+    assert order == ["wake", "turn"]
+
+
+@pytest.mark.asyncio
+async def test_no_idle_behavior_while_napping(monkeypatch: Any) -> None:
+    """A napping robot makes no idle moves, however long it has been quiet."""
+    handler = _plain_handler()
+    handler.last_activity_time = time.monotonic() - (handler.IDLE_BEHAVIOR_THRESHOLD_S + 10.0)
+    handler.last_idle_behavior_time = handler.last_activity_time
+    handler.deps.movement_manager.is_idle.return_value = True
+    handler._response_done_event.set()
+    _napping(handler, began_at=time.monotonic())
+    send_idle_signal = AsyncMock()
+    monkeypatch.setattr(handler, "send_idle_signal", send_idle_signal)
+    monkeypatch.setattr(conv_mod, "wait_for_item", AsyncMock(return_value=None))
+
+    await handler.emit()
+
+    send_idle_signal.assert_not_awaited()
