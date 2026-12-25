@@ -1,51 +1,12 @@
-import os
 import logging
 from typing import Any
-from pathlib import Path
 from datetime import UTC, tzinfo, datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from reachy_mini_conversation_app.local_time import load_timezone, local_timezone
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 
 logger = logging.getLogger(__name__)
-
-# The system's local timezone: a link into the zoneinfo tree names it; /etc/timezone (Debian) as well.
-_LOCALTIME_PATH = Path("/etc/localtime")
-_TIMEZONE_FILE_PATH = Path("/etc/timezone")
-
-
-def _load_timezone(name: str) -> ZoneInfo | None:
-    """Return the IANA timezone with this name, or None when it is unknown."""
-    try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError, OSError):
-        # OSError: region folders like "Canada" or "US" exist in the zoneinfo tree but are not zones.
-        return None
-
-
-def _system_timezone() -> tuple[tzinfo | None, str]:
-    """Return the host's local timezone and its name, read locally; (None, "") if it cannot be named."""
-    try:
-        target = str(_LOCALTIME_PATH.resolve(strict=True))
-    except OSError:
-        target = ""
-    if "zoneinfo/" in target:
-        name = target.split("zoneinfo/", 1)[1]
-        # The posix/ and right/ trees hold the same zones (right/ counting leap seconds): name them plainly.
-        for tree in ("posix/", "right/"):
-            name = name.removeprefix(tree)
-        zone = _load_timezone(name)
-        if zone is not None:
-            return zone, zone.key
-    try:
-        zone = _load_timezone(_TIMEZONE_FILE_PATH.read_text(encoding="utf-8").strip())
-    except (OSError, UnicodeDecodeError):
-        zone = None
-    if zone is not None:
-        return zone, zone.key
-    # The C library's idea of local time: a fixed offset, named by an abbreviation like "CET" or "UTC".
-    return datetime.now().astimezone().tzinfo, ""
 
 
 def _offset_minutes(now: datetime) -> int:
@@ -98,24 +59,18 @@ class GetTime(Tool):
         compare_name = str(kwargs.get("compare_timezone") or "").strip()
         logger.info("Tool call: get_time timezone=%s compare_timezone=%s", timezone_name, compare_name)
 
-        compare_zone = _load_timezone(compare_name) if compare_name else None
+        compare_zone = load_timezone(compare_name) if compare_name else None
         if compare_name and compare_zone is None:
             return {"error": f"unknown timezone '{compare_name}'; pass an IANA name like 'Asia/Tokyo'"}
 
         zone: tzinfo | None = None
         if timezone_name:
-            zone = _load_timezone(timezone_name)
+            zone = load_timezone(timezone_name)
             if zone is None:
                 return {"error": f"unknown timezone '{timezone_name}'; pass an IANA name like 'Europe/Paris'"}
-        elif process_timezone := os.environ.get("TZ"):
-            # An explicit process timezone wins; one that is no IANA name (a POSIX rule) is left to the C library.
-            zone = _load_timezone(process_timezone.removeprefix(":"))
-            if zone is None:
-                zone = datetime.now().astimezone().tzinfo
-            else:
-                timezone_name = str(zone)
         else:
-            zone, timezone_name = _system_timezone()
+            # TZ from the instance .env (read now: it can be set after start), else the system's zone.
+            zone, timezone_name = local_timezone()
 
         now_utc = datetime.now(UTC)
         base_now = now_utc.astimezone(zone)

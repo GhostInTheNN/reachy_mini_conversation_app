@@ -1,10 +1,11 @@
 import logging
 from typing import Any, Dict
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import numpy as np
 
 from reachy_mini_conversation_app.timers import MAX_TIMERS, MAX_SECONDS, describe_duration
+from reachy_mini_conversation_app.local_time import local_now
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 
@@ -54,7 +55,8 @@ class SetTimer(Tool):
         timer = deps.timers.start(round(total), label)
         if isinstance(timer, str):
             return {"error": timer}
-        ends = datetime.now() + timedelta(seconds=timer.seconds)
+        now, _zone_name = local_now()  # the robot's local time, TZ from the instance .env included
+        ends = now + timedelta(seconds=timer.seconds)
         return {
             "status": "timer set",
             "id": timer.id,

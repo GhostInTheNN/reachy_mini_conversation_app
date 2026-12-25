@@ -346,3 +346,27 @@ async def test_no_announcement_after_the_goodbye(monkeypatch: Any) -> None:
     assert not await asyncio.wait_for(waiting, 1.0)
     assert not await handler.announce("done again")
     handler.connection.conversation.item.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_timer_ends_at_the_robot_local_time_from_tz_set_after_start(monkeypatch: Any) -> None:
+    """ends_at follows TZ from the instance .env, set after import, not the system's zone."""
+    from datetime import UTC, datetime
+
+    import reachy_mini_conversation_app.local_time as local_time_module
+
+    instant = datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
+    clock = MagicMock(
+        now=MagicMock(side_effect=lambda zone=None: instant if zone is None else instant.astimezone(zone))
+    )
+    monkeypatch.setattr(local_time_module, "datetime", clock)
+    monkeypatch.setattr(
+        local_time_module, "system_timezone", lambda: (local_time_module.ZoneInfo("Europe/London"), "Europe/London")
+    )
+    monkeypatch.delenv("TZ", raising=False)
+    board = TimerBoard()
+    assert (await SetTimer()(_deps(board), minutes=10))["ends_at"] == "13:10:00"  # London, summer time
+
+    monkeypatch.setenv("TZ", "America/New_York")
+    assert (await SetTimer()(_deps(board), minutes=10))["ends_at"] == "08:10:00"
+    board.cancel(board.timers())
