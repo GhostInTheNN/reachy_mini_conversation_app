@@ -684,6 +684,14 @@ class LoopFrequencyStats:
         self.count = 0
 
 
+class MoveRefused(RuntimeError):
+    """A move asked for while the movement loop is stopped (a nap, shutdown) or the body is being parked."""
+
+    def __init__(self) -> None:
+        """Say why, for the model."""
+        super().__init__("I can't move right now: my movement is stopped (napping or shutting down)")
+
+
 class MovementManager:
     """Coordinate sequential moves and robot output at 100 Hz.
 
@@ -796,7 +804,7 @@ class MovementManager:
         ``home`` is where the body will face once the turns already queued have run, so turns queued one after
         another add up. The move resolves the target again from the actual home when it starts, which differs only
         if the queue was cleared meanwhile. Nothing is queued when the body would turn less than a degree.
-        Thread-safe.
+        Raises ``MoveRefused`` while the body is being parked or the loop is stopped. Thread-safe.
         """
 
         def target(home: float) -> float:
@@ -805,11 +813,20 @@ class MovementManager:
         with self._plan_lock:
             start = self._body_home_yaw if self._planned_body_home_yaw is None else self._planned_body_home_yaw
             end = target(start)
-            if self._parking or abs(end - start) < np.deg2rad(1.0):
+            if self._parking:
+                raise MoveRefused()
+            if abs(end - start) < np.deg2rad(1.0):
                 return start, start
             self._planned_body_home_yaw = end
             self._command_queue.put(("queue_move", BodyGotoMove(target, sets_home=True)))
         return start, end
+
+    def _turn_to_front_unless_parking(self) -> None:
+        """Queue a turn back to front for face following; parking turns the body to front anyway."""
+        try:
+            self.queue_body_turn(lambda _home: 0.0)
+        except MoveRefused:
+            pass
 
     def turn_body_to_front(self, timeout: float | None = None) -> bool:
         """Park the body: turn it back to front at the usual speed and wait; return True once it faces front.
@@ -879,12 +896,13 @@ class MovementManager:
         """Queue a primary move to run after the currently executing one.
 
         Thread-safe: the move is enqueued via the worker command queue so the
-        control loop remains the sole mutator of movement state. Refused once the body is being parked.
+        control loop remains the sole mutator of movement state. Refused, raising ``MoveRefused``, once the body
+        is being parked, until the loop starts again: the caller must not report the move as done.
         """
         with self._plan_lock:
             if self._parking:
                 logger.info("Not queueing a move: the body is being parked for sleep or shutdown")
-                return
+                raise MoveRefused()
             self._command_queue.put(("queue_move", move))
 
     def play_gesture(self, move: Move) -> None:
@@ -1051,7 +1069,7 @@ class MovementManager:
                 # Following a face moves the head toward the face and the kinematics drag the body after it:
                 # turn the body back to front first, then start following.
                 if abs(self.planned_body_home_yaw) > BODY_FRONT_TOLERANCE:
-                    self.queue_body_turn(lambda _home: 0.0)
+                    self._turn_to_front_unless_parking()
                 self._tracking_deferred = True
                 return
             self._tracking_deferred = False
@@ -1127,7 +1145,7 @@ class MovementManager:
             return  # something else (an emotion) swings the body: wait for it to come back
         if abs(self._body_home_yaw) > BODY_FRONT_TOLERANCE:
             # The turn back to front was cleared: queue it again.
-            self.queue_body_turn(lambda _home: 0.0)
+            self._turn_to_front_unless_parking()
             return
         self._tracking_deferred = False
         self._set_head_tracking_now(True)

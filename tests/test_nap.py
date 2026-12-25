@@ -61,10 +61,12 @@ def test_a_nap_parks_a_turned_body_then_sleeps_and_waking_starts_from_the_measur
         assert abs(robot.ik_bodies[-1]) <= np.deg2rad(1.0)
         assert manager._thread is None  # nothing moves the robot while it naps
 
-        # Moves asked for while napping are refused, not queued for later.
+        # Moves asked for while napping are refused, out loud, not queued for later.
         waiting = manager._command_queue.qsize()
-        manager.queue_move(MagicMock())
-        manager.queue_body_turn(lambda home: home + 0.5)
+        with pytest.raises(moves.MoveRefused):
+            manager.queue_move(MagicMock())
+        with pytest.raises(moves.MoveRefused):
+            manager.queue_body_turn(lambda home: home + 0.5)
         manager.play_gesture(MagicMock())
         assert manager._command_queue.qsize() == waiting
 
@@ -330,6 +332,68 @@ def test_a_failed_sleep_move_that_cannot_get_up_stays_down_until_woken() -> None
     assert "stay down" in nap.nap()["error"]
     assert nap.napping
     manager.start.assert_not_called()
+
+
+def test_a_loop_that_will_not_restart_is_retried_by_the_next_wake() -> None:
+    """Up, but the movement loop would not start: still napping, so the next wake only retries starting it."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    try:
+        nap.nap()
+        start = manager.start
+        manager.start = MagicMock(side_effect=RuntimeError("no pose"))  # type: ignore[method-assign]
+        assert "try again" in nap.wake()["error"]
+        assert nap.napping and not nap.lying_down()
+        with pytest.raises(moves.MoveRefused):  # and a tool hears it, rather than a move silently dropped
+            manager.queue_move(MagicMock())
+        wake_ups = robot.calls.count("wake_up")
+
+        manager.start = start  # type: ignore[method-assign]
+        assert nap.wake() == {"status": "awake"}
+        assert robot.calls.count("wake_up") == wake_ups  # already up: no second wake-up move
+        assert not nap.napping and manager._thread is not None
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+@pytest.mark.asyncio
+async def test_a_moving_tool_retries_a_stopped_loop_then_moves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A moving tool after a failed restart gets the loop going and moves, or says it cannot."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    deps = ToolDependencies(reachy_mini=robot, movement_manager=manager, nap=nap)  # type: ignore[arg-type]
+    monkeypatch.setattr(core_tools, "get_tools", lambda: {"move_head": MoveHead()})
+    try:
+        nap.nap()
+        start = manager.start
+        manager.start = MagicMock(side_effect=RuntimeError("no pose"))  # type: ignore[method-assign]
+        nap.wake()
+        result = await core_tools.dispatch_tool_call("move_head", '{"direction": "left"}', deps)
+        assert "could not restart" in result["error"]
+
+        manager.start = start  # type: ignore[method-assign]
+        assert await core_tools.dispatch_tool_call("move_head", '{"direction": "left"}', deps) == {
+            "status": "looking left"
+        }
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+@pytest.mark.asyncio
+async def test_a_move_refused_by_a_stopped_loop_is_a_tool_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shutting down, the loop is stopped: a moving tool says so instead of reporting success."""
+    from reachy_mini_conversation_app.tools.dance import Dance
+
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    manager.park_body_at_front()
+    deps = ToolDependencies(reachy_mini=robot, movement_manager=manager)  # type: ignore[arg-type]
+    monkeypatch.setattr(core_tools, "get_tools", lambda: {"move_head": MoveHead(), "dance": Dance()})
+    for name, args in (("move_head", '{"direction": "left"}'), ("dance", "{}")):
+        result = await core_tools.dispatch_tool_call(name, args, deps)
+        assert "can't move right now" in result["error"], name
 
 
 def test_the_turn_that_asked_for_the_nap_does_not_wake_it() -> None:

@@ -70,6 +70,9 @@ class NapController:
         self._lock = threading.Lock()
         self._napping = False
         self._closed = False
+        # Up again, but the movement loop would not start: still ``napping``, so the next wake trigger (a turn, an
+        # unmute, a moving tool) retries starting it.
+        self._up_but_stopped = False
         self._nap_settled_at: float | None = None
         # The microphone input gate: shut while a move plays, and until its sound has played out.
         self._moving = False
@@ -78,7 +81,7 @@ class NapController:
 
     @property
     def napping(self) -> bool:
-        """Return True from the moment a nap is asked for until the robot is awake again."""
+        """Return True from the moment a nap is asked for until the robot is awake and its movement loop runs."""
         return self._napping
 
     @property
@@ -98,7 +101,7 @@ class NapController:
 
     def lying_down(self) -> bool:
         """Return True while a nap is going down and for ``NAP_SETTLE_S`` after it is down."""
-        if not self._napping:
+        if not self._napping or self._up_but_stopped:
             return False
         settled = self._nap_settled_at
         return settled is None or time.monotonic() - settled < NAP_SETTLE_S
@@ -167,8 +170,11 @@ class NapController:
             if error is not None:
                 logger.error("Not napping: %s", error)
                 resumed = self._resume()
+                if resumed is not None:
+                    self._stopped_while_up()
+                    return {"error": f"{error}; {resumed}"}
                 self._napping = False
-                return {"error": error if resumed is None else f"{error}; {resumed}"}
+                return {"error": error}
             # Rest limp at the sleep pose, as the daemon does.
             time.sleep(SETTLE_BEFORE_LIMP_S)
             try:
@@ -185,19 +191,24 @@ class NapController:
                 return {"status": "already awake"}
             if self._closed:
                 return {"error": "the app is shutting down"}
-            logger.info("Waking up from a nap")
-            try:
-                with self._holding_mic(_WAKE_UP_SOUND_S - _WAKE_UP_MOVE_AFTER_SOUND_S):
-                    self._get_up()
-            except Exception as e:
-                # The robot is still down: starting the loop now would pull it up at breathing speed.
-                logger.error("The wake-up move failed; still napping: %s", e)
-                return {"error": f"could not wake up: {type(e).__name__}: {e}"}
+            if self._up_but_stopped:
+                logger.info("Up from a nap already: starting the movement loop again")
+            else:
+                logger.info("Waking up from a nap")
+                try:
+                    with self._holding_mic(_WAKE_UP_SOUND_S - _WAKE_UP_MOVE_AFTER_SOUND_S):
+                        self._get_up()
+                except Exception as e:
+                    # The robot is still down: starting the loop now would pull it up at breathing speed.
+                    logger.error("The wake-up move failed; still napping: %s", e)
+                    return {"error": f"could not wake up: {type(e).__name__}: {e}"}
             resumed = self._resume()
-            self._napping = False
-            self._nap_settled_at = None
             if resumed is not None:
-                return {"error": f"awake, but {resumed}"}
+                self._stopped_while_up()
+                return {"error": f"awake, but {resumed}; I will try again when asked to move"}
+            self._napping = False
+            self._up_but_stopped = False
+            self._nap_settled_at = None
             return {"status": "awake"}
 
     def wake_in_background(self, reason: str) -> None:
@@ -214,6 +225,13 @@ class NapController:
         """
         with self._lock:
             self._closed = True
+
+    def _stopped_while_up(self) -> None:
+        """Stay ``napping``, up, with the movement loop down, so the next wake trigger retries starting it."""
+        self._up_but_stopped = True
+        self._napping = True
+        if self._nap_settled_at is None:
+            self._nap_settled_at = time.monotonic()  # speech from now on is a new turn, which retries
 
     def _get_up(self) -> None:
         """Power the motors, bring a body pushed while limp back to front, then run the SDK's wake-up move."""

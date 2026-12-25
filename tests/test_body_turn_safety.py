@@ -304,17 +304,26 @@ def test_parking_for_sleep_refuses_moves_queued_during_the_wait() -> None:
     manager = MovementManager(robot)  # type: ignore[arg-type]
     manager.start()
     parked: list[bool] = []
+    refused: list[bool] = []
     parking = threading.Thread(target=lambda: parked.append(manager.park_body_at_front()))
     try:
         parking.start()
         while parking.is_alive():
-            manager.queue_body_turn(lambda home: home + 0.5)
-            manager.queue_move(BodyGotoMove(lambda home: home + 0.5, sets_home=True))
+            # Refused out loud, so a tool cannot report a move that never runs.
+            for ask in (
+                lambda: manager.queue_body_turn(lambda home: home + 0.5),
+                lambda: manager.queue_move(BodyGotoMove(lambda home: home + 0.5, sets_home=True)),
+            ):
+                try:
+                    ask()
+                except moves.MoveRefused:
+                    refused.append(True)
             manager.set_head_tracking(True)
             parking.join(timeout=0.05)
     finally:
         manager.stop(reset_to_neutral=False)
     assert parked == [True]
+    assert refused
     assert abs(robot.body_yaw) <= np.deg2rad(1.0)
     assert robot.goto_calls == [] and robot.tracking == []
     # Real ticks vary: every step stays within 1.5 ticks' worth.
