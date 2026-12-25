@@ -50,6 +50,8 @@ def _wait_for(predicate: Callable[[], bool], timeout: float = 1.0) -> bool:
 def test_stop_can_skip_neutral_reset(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sleep shutdown should stop the movement loop without undoing the sleep pose."""
     robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
     manager = MovementManager(robot)
     started = threading.Event()
 
@@ -491,7 +493,7 @@ def test_recorded_moves_play_facing_the_body_home() -> None:
     # An emotion swinging the body past the limit from the home limit is held at the limit.
     manager._body_home_yaw = BODY_HOME_LIMIT
     fake = _FakeMove(emotion_head)
-    fake.evaluate = lambda t: (emotion_head, np.array([0.0, 0.0]), 1.0)  # type: ignore[method-assign]
+    fake.evaluate = lambda t: (emotion_head, np.array([0.0, 0.0]), 1.5)  # type: ignore[method-assign]
     recorded.get.return_value = fake
     manager.state.current_move = EmotionQueueMove("happy", recorded)
     assert manager._get_primary_pose(manager._now())[2] == pytest.approx(SAFE_BODY_YAW)

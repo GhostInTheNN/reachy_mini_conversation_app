@@ -25,7 +25,8 @@ class SweepLook(Tool):
 
     name = "sweep_look"
     description = (
-        "Sweep head from left to right while rotating the body, pausing at each extreme, then return to center"
+        "Sweep head from left to right while rotating the body, pausing at each extreme, then return to center. "
+        "Stops following the user's face."
     )
     needs_response = False
     parameters_schema = {

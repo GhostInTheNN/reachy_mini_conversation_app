@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from body_rig import Rig, FakeRobot
 
+from reachy_mini_conversation_app.moves import MAX_WORLD_HEAD_YAW, MAX_RELATIVE_HEAD_YAW
 from reachy_mini_conversation_app.tools.turn_body import TURN_LIMIT_DEG, TurnBody
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 
@@ -23,8 +24,8 @@ async def _turn(rig: Rig, **kwargs: Any) -> dict[str, Any]:
 
 def test_turn_limit_leaves_room_for_the_head() -> None:
     """The limit plus the head's widest turn from the body stays short of facing straight back."""
-    assert TURN_LIMIT_DEG == 100
-    assert TURN_LIMIT_DEG + 60 < 170
+    assert TURN_LIMIT_DEG == 90
+    assert TURN_LIMIT_DEG + np.degrees(MAX_RELATIVE_HEAD_YAW) < np.degrees(MAX_WORLD_HEAD_YAW)
     assert f"{TURN_LIMIT_DEG}°" in TurnBody.description
 
 
@@ -38,9 +39,9 @@ def test_turn_limit_leaves_room_for_the_head() -> None:
         (30.0, {"direction": "left", "degrees": 30}, 60.0),  # relative to where the body faces
         (60.0, {"direction": "right", "degrees": 90}, -30.0),
         (0.0, {"direction": "around"}, TURN_LIMIT_DEG),  # as far as the base goes, on the side with room
-        (90.0, {"direction": "around"}, -TURN_LIMIT_DEG),
+        (80.0, {"direction": "around"}, -TURN_LIMIT_DEG),
         (-60.0, {"direction": "around"}, TURN_LIMIT_DEG),
-        (90.0, {"direction": "front"}, 0.0),
+        (80.0, {"direction": "front"}, 0.0),
         (-45.0, {"direction": "center"}, 0.0),
     ],
 )
@@ -57,7 +58,7 @@ async def test_turn_body_targets(home: float, kwargs: dict[str, Any], target: fl
 @pytest.mark.asyncio
 async def test_turn_body_clamps_to_the_limit() -> None:
     """A turn past the limit stops there and says so."""
-    rig = _rig(80.0)
+    rig = _rig(70.0)
     result = await _turn(rig, direction="left", degrees=90)
     assert result["body_yaw_deg"] == TURN_LIMIT_DEG
     assert "stopped at the limit" in result["status"]

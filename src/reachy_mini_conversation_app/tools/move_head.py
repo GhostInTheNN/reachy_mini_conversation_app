@@ -17,7 +17,8 @@ class MoveHead(Tool):
     name = "move_head"
     description = (
         "Move your head in a given direction: left, right, up, down or front. "
-        "Directions are relative to where your body faces; the body stays turned."
+        "Directions are relative to where your body faces; the body stays turned. "
+        "Stops following the user's face."
     )
     needs_response = False
     parameters_schema = {

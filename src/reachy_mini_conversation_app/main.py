@@ -285,19 +285,24 @@ def run(
             except Exception as e:
                 logger.debug("Error disabling wobbling before sleep: %s", e)
 
-            # The sleep move takes the body to front quickly: turn a turned body back first, at the usual speed.
+            # The sleep move takes the body to front quickly: park a turned body at front first, at a safe speed,
+            # and stop the movement loop. If the body cannot be brought to front, don't run the sleep move.
             try:
-                movement_manager.turn_body_to_front()
+                body_parked = movement_manager.park_body_at_front()
             except Exception as e:
-                logger.warning("Could not turn the body back to front before sleeping: %s", e)
+                logger.error("Could not turn the body back to front before sleeping: %s", e)
+                movement_manager.stop(reset_to_neutral=False)
+                body_parked = False
 
-            movement_manager.stop(reset_to_neutral=False)
-
-            try:
-                robot.goto_sleep()
-            except Exception as e:
-                sleep_error = f"{type(e).__name__}: {e}"
-                logger.error("Failed to move Reachy Mini to sleep pose: %s", e)
+            if not body_parked:
+                sleep_error = "the body could not be turned back to front, so the sleep move was skipped"
+                logger.error("Not moving to the sleep pose: %s", sleep_error)
+            else:
+                try:
+                    robot.goto_sleep()
+                except Exception as e:
+                    sleep_error = f"{type(e).__name__}: {e}"
+                    logger.error("Failed to move Reachy Mini to sleep pose: %s", e)
 
             stop_current_app_requested = False
             if app_stop_event is None or not app_stop_event.is_set():
@@ -388,10 +393,10 @@ def run(
         # the shutdown came from the voice go_to_sleep tool the robot is
         # already in the sleep pose; on a plain stop it stays awake and
         # the daemon returns it to neutral once the process exits. That
-        # return is quick, so a turned body is turned back to front first,
-        # at the usual speed (a no-op once go_to_sleep has stopped the loop).
+        # return is quick, so a turned body is parked at front first, at a
+        # safe speed (a no-op once go_to_sleep has stopped the loop).
         try:
-            movement_manager.turn_body_to_front()
+            movement_manager.park_body_at_front()
         except Exception as e:
             logger.warning("Could not turn the body back to front before stopping: %s", e)
         movement_manager.stop(reset_to_neutral=False)

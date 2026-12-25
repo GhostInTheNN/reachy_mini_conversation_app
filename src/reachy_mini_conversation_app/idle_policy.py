@@ -99,6 +99,9 @@ async def start_idle_tool_call(
     idle_duration: float,
 ) -> BackgroundTool | None:
     """Start a locally selected idle tool and publish the console notification."""
+    if getattr(deps.movement_manager, "head_tracking_enabled", False) is True:
+        # move_head stops face following; an idle glance must not end it.
+        available_tool_names = [name for name in available_tool_names if name != MoveHead.name]
     selected_tool = choose_idle_tool_call(available_tool_names)
     if selected_tool is None:
         logger.warning("No idle tools are available; idle action skipped")

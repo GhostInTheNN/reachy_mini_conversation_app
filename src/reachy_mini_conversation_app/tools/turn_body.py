@@ -38,7 +38,14 @@ def _wanted_deg(direction: str, degrees: float, home_deg: float) -> float:
 
 
 class TurnBody(Tool):
-    """Rotate the whole body on its base, relative to where it faces now."""
+    """Rotate the whole body on its base, relative to where it faces now.
+
+    The body stays turned until turned again. On sleep and on a normal shutdown it is turned back to front at the
+    usual speed first. Known risk: if the app crashes or is killed while the body is turned, nothing turns it
+    back first, and the daemon returns it to front on its own in 0.3 to 1.5 s, timed from the head alone. With
+    the body at the 90° limit and the head along it, that peaks at about 110°/s; with the head already looking
+    back toward front, it can be faster still. This is why the limit is kept to 90°.
+    """
 
     name = "turn_body"
     description = (
@@ -49,7 +56,7 @@ class TurnBody(Tool):
         f"go, to {TURN_LIMIT_DEG}° on the side with the most room. 'front' turns you back to your normal "
         "forward-facing position: use it for 'turn back', 'face forward' or 'face me again'. Your head turns "
         "with your body and keeps its pose, and the body stays turned (looking around with move_head keeps "
-        "it) until you turn again. Turning left, right or around stops following the user's face."
+        "it) until you turn again. Turning stops following the user's face."
     )
     needs_response = False
     parameters_schema = {
