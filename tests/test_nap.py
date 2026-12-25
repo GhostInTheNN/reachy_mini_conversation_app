@@ -400,6 +400,29 @@ def test_a_loop_that_will_not_restart_is_retried_by_the_next_wake() -> None:
         manager.stop(reset_to_neutral=False)
 
 
+def test_a_nap_asked_for_while_up_with_the_loop_stopped_lies_down() -> None:
+    """Up but stopped is not napping as far as the user can see: a nap goes down again, then wakes as usual."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    try:
+        nap.nap()
+        start = manager.start
+        manager.start = MagicMock(side_effect=RuntimeError("no pose"))  # type: ignore[method-assign]
+        nap.wake()
+        assert nap.napping and not nap.resting
+        sleeps = robot.calls.count("goto_sleep")
+
+        assert nap.nap()["status"].startswith("napping")
+        assert robot.calls.count("goto_sleep") == sleeps + 1 and nap.resting and not robot.motors_on
+
+        manager.start = start  # type: ignore[method-assign]
+        assert nap.wake() == {"status": "awake"}
+        assert not nap.napping and manager._thread is not None
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
 @pytest.mark.asyncio
 async def test_a_moving_tool_retries_a_stopped_loop_then_moves(monkeypatch: pytest.MonkeyPatch) -> None:
     """A moving tool after a failed restart gets the loop going and moves, or says it cannot."""

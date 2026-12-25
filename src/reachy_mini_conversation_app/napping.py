@@ -132,14 +132,18 @@ class NapController:
         with self._lock:
             if self._closed:
                 return {"error": "the app is shutting down"}
-            if self._napping:
+            if self.resting:
                 return {"status": "already napping"}
+            # Up with the movement loop stopped (it would not restart): lie down from there, loop already down.
+            was_up_but_stopped = self._up_but_stopped
+            self._up_but_stopped = False
             self._napping = True
             self._nap_settled_at = None
             logger.info("Taking a nap")
             manager = self._movement_manager
-            self._follow_face_on_wake = bool(manager.head_tracking_enabled)
-            if self._follow_face_on_wake:
+            if not was_up_but_stopped:  # stopped, the manager no longer says whether it followed a face
+                self._follow_face_on_wake = bool(manager.head_tracking_enabled)
+            if self._follow_face_on_wake and not was_up_but_stopped:
                 # Ahead of the parking, which clears the queue behind it: the daemon stops aiming the head first.
                 manager.set_head_tracking(False)
             try:
