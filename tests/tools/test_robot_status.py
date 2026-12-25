@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -167,17 +168,16 @@ async def test_wifi_missing_route_is_explained(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.asyncio
-async def test_account_reports_only_login_state(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The account topic must never carry a token, even if the daemon sends one."""
-    _fake_get(
-        monkeypatch,
-        {robot_status_module._HF_STATUS_PATH: {"is_logged_in": True, "username": "someone", "token": "hf_secret"}},
-    )
+async def test_there_is_no_account_topic(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Hugging Face sign-in state is not offered: the daemon would ask the Hub for it."""
+    calls = _fake_get(monkeypatch, {})
 
     result = await robot_status_module.RobotStatus()(_deps(), topic="account")
 
-    assert result == {"topic": "account", "is_logged_in": True, "username": "someone"}
-    assert "hf_secret" not in str(result)
+    assert result == {"error": "unknown topic 'account'"}
+    assert "account" not in robot_status_module.RobotStatus.parameters_schema["properties"]["topic"]["enum"]
+    assert "hf-auth" not in Path(robot_status_module.__file__).read_text(encoding="utf-8")
+    assert calls == []
 
 
 @pytest.mark.asyncio

@@ -14,14 +14,12 @@ logger = logging.getLogger(__name__)
 _DAEMON_STATUS_PATH = "/api/daemon/status"
 _UPDATE_PATH = "/update/available"
 _WIFI_PATH = "/wifi/status"
-_HF_STATUS_PATH = "/api/hf-auth/status"
 _IMU_PATH = "/api/state/imu"
 _INSTALLED_APPS_PATH = "/api/apps/list-available/installed"
 
-# Checking PyPI for a newer release goes over the internet. So does the HF sign-in
-# check: the daemon's /hf-auth/status calls whoami() from an async route, so a cold
-# lookup both runs slow and stalls the daemon loop. Listing apps shells out to the
-# apps venv on a 5 s daemon-side budget. The plain local reads stay on the default.
+# Checking PyPI for a newer release goes over the internet. Listing apps shells out to
+# the apps venv on a 5 s daemon-side budget. The plain local reads stay on the default.
+# There is no Hugging Face sign-in topic: the daemon answers it by calling the Hub.
 _NETWORK_TIMEOUT_S = 10.0
 
 # Gyroscope magnitude, rad/s, above which the head is considered moving. At rest the
@@ -94,14 +92,6 @@ async def _wifi(deps: ToolDependencies) -> dict[str, Any]:
     return result
 
 
-async def _account(deps: ToolDependencies) -> dict[str, Any]:
-    """Report the Hugging Face sign-in state (never the token)."""
-    status = await _get(deps, _HF_STATUS_PATH, timeout_s=_NETWORK_TIMEOUT_S)
-    if not isinstance(status, dict):
-        return {"error": "daemon returned an unexpected auth status"}
-    return {"is_logged_in": status.get("is_logged_in"), "username": status.get("username")}
-
-
 async def _imu(deps: ToolDependencies) -> dict[str, Any]:
     """Report which way the head is tilted, whether it is moving, and its temperature."""
     reading = await _get(deps, _IMU_PATH)
@@ -145,7 +135,6 @@ _TOPICS = {
     "name": _name,
     "software": _software,
     "wifi": _wifi,
-    "account": _account,
     "imu": _imu,
     "apps": _apps,
 }
@@ -158,7 +147,7 @@ class RobotStatus(Tool):
     description = (
         "Read Reachy's own status. Topics: 'name' for the robot's configured name, 'software' for the running "
         "version and whether an update is available, 'wifi' for the IP address and the network it is connected "
-        "to, 'account' for the Hugging Face sign-in state, 'imu' for which way the head is tilted, whether it "
+        "to, 'imu' for which way the head is tilted, whether it "
         "is moving, and its temperature, 'apps' for the apps installed on the robot."
     )
     parameters_schema = {
