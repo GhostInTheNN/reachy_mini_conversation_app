@@ -292,7 +292,9 @@ def run(
             except Exception as e:
                 logger.debug("Error disabling wobbling before sleep: %s", e)
 
-            # No nap or wake from here on. A napping robot is already parked and in the sleep pose.
+            # No nap or wake from here on. A napping robot is already parked and in the sleep pose; a body
+            # pushed round during the nap is brought back to front gently first.
+            nap_controller.front_before_exit()
             nap_controller.close()
             # The sleep move takes the body to front quickly: park a turned body at front first, at a safe speed,
             # and stop the movement loop. If the body cannot be brought to front, don't run the sleep move.
@@ -409,6 +411,7 @@ def run(
         # the daemon returns it to neutral once the process exits. That
         # return is quick, so a turned body is parked at front first, at a
         # safe speed (a no-op once go_to_sleep or a nap has stopped the loop).
+        nap_controller.front_before_exit()  # else the daemon brings a body pushed during a nap back, fast
         nap_controller.close()
         if not nap_controller.resting:  # a napping robot stays down in its sleep pose
             try:

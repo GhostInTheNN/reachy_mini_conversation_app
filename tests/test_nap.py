@@ -204,6 +204,46 @@ def test_a_body_pushed_round_while_limp_comes_back_to_front_gently_before_gettin
         manager.stop(reset_to_neutral=False)
 
 
+@pytest.mark.parametrize("pushed_deg", [90.0, -150.0])
+def test_a_body_pushed_during_a_nap_comes_back_gently_before_the_app_exits(pushed_deg: float) -> None:
+    """Powered for the turn only: front at 32°/s at most, head carried round, then limp again, still napping."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    try:
+        nap.nap()
+        robot.body_yaw = float(np.deg2rad(pushed_deg))
+        robot.head = moves.turn_about_vertical(robot.head, robot.body_yaw)
+        resting_head_in_body = moves.turn_about_vertical(robot.head, -robot.body_yaw)
+        start = len(robot.calls)
+
+        nap.front_before_exit()
+
+        assert robot.calls[start:] == ["enable_motors", "goto_target", "disable_motors"]
+        assert robot.goto_calls[-1] == {"duration": pytest.approx(abs(pushed_deg) / 32.0), "body_yaw": 0.0}
+        assert robot.body_yaw == 0.0 and not robot.motors_on
+        np.testing.assert_allclose(robot.head, resting_head_in_body, atol=1e-9)  # still in the sleep pose
+        assert nap.resting
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+def test_nothing_moves_before_exit_unless_a_limp_body_was_pushed() -> None:
+    """At front, awake, or never napped: the exit step does nothing."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    try:
+        nap.front_before_exit()  # awake
+        nap.nap()
+        robot.body_yaw = float(np.deg2rad(1.5))
+        start = len(robot.calls)
+        nap.front_before_exit()
+        assert robot.calls[start:] == []
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
 def test_a_body_left_at_front_while_limp_needs_no_turn() -> None:
     """Within 2°, the wake-up move runs straight after the motors come on."""
     robot = FakeRobot(0.0)

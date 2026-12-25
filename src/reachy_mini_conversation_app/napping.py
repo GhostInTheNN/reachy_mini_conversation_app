@@ -73,6 +73,7 @@ class NapController:
         # Up again, but the movement loop would not start: still ``napping``, so the next wake trigger (a turn, a
         # moving tool, wake_up) retries starting it.
         self._up_but_stopped = False
+        self._limp = False  # the motors are off for the nap
         self._nap_settled_at: float | None = None
         # The microphone input gate: shut while a move plays, and until its sound has played out.
         self._moving = False
@@ -184,6 +185,7 @@ class NapController:
             time.sleep(SETTLE_BEFORE_LIMP_S)
             try:
                 self._robot.disable_motors()
+                self._limp = True
             except Exception as e:
                 logger.warning("Could not turn the motors off for the nap; resting powered: %s", e)
             self._nap_settled_at = time.monotonic()
@@ -235,19 +237,55 @@ class NapController:
         """Power the motors, bring a body pushed while limp back to front, then run the SDK's wake-up move."""
         robot = self._robot
         robot.enable_motors()  # the daemon pins every target to the measured pose first: nothing snaps
-        head_joints, _ = robot.get_current_joint_positions()
-        body_yaw = float(head_joints[0])
-        body_degrees = abs(float(np.degrees(body_yaw)))
-        if body_degrees > PUSHED_BODY_DEG:
-            logger.info("The body was turned %.0f° while napping; bringing it back to front", body_degrees)
-            # The head turned with the body: carry it round, so it keeps its pose relative to the body.
-            head = np.asarray(robot.get_current_head_pose(), dtype=np.float64)
-            robot.goto_target(
-                head=turn_about_vertical(head, -body_yaw),
-                duration=max(1.0, body_degrees / PUSHED_BODY_DEG_PER_S),
-                body_yaw=0.0,
-            )
+        self._limp = False
+        self._bring_pushed_body_to_front()
         robot.wake_up()
+
+    def _pushed_body_yaw(self) -> float | None:
+        """Return the body yaw if it was turned more than ``PUSHED_BODY_DEG`` from front, else None."""
+        head_joints, _ = self._robot.get_current_joint_positions()
+        body_yaw = float(head_joints[0])
+        return body_yaw if abs(float(np.degrees(body_yaw))) > PUSHED_BODY_DEG else None
+
+    def _bring_pushed_body_to_front(self) -> None:
+        """Turn a body pushed round while limp back to front gently, the head carried round with it; powered."""
+        body_yaw = self._pushed_body_yaw()
+        if body_yaw is None:
+            return
+        body_degrees = abs(float(np.degrees(body_yaw)))
+        logger.info("The body was turned %.0f° while napping; bringing it back to front", body_degrees)
+        # The head turned with the body: carry it round, so it keeps its pose relative to the body.
+        head = np.asarray(self._robot.get_current_head_pose(), dtype=np.float64)
+        self._robot.goto_target(
+            head=turn_about_vertical(head, -body_yaw),
+            duration=max(1.0, body_degrees / PUSHED_BODY_DEG_PER_S),
+            body_yaw=0.0,
+        )
+
+    def front_before_exit(self) -> None:
+        """Before the app exits, bring a body pushed round during the nap back to front gently, then go limp again.
+
+        Left turned, the daemon would not find the robot at rest and would bring it back itself, much faster.
+        Does nothing unless the robot rests limp in its sleep pose with its body turned more than 2°.
+        """
+        with self._lock:
+            if not self.resting or not self._limp:
+                return
+            try:
+                if self._pushed_body_yaw() is None:
+                    return
+                self._robot.enable_motors()
+                self._limp = False
+                self._bring_pushed_body_to_front()
+            except Exception as e:
+                logger.error("Could not bring the body back to front before exiting: %s", e)
+            finally:
+                if not self._limp:
+                    try:
+                        self._robot.disable_motors()
+                        self._limp = True
+                    except Exception as e:
+                        logger.warning("Could not turn the motors off again before exiting: %s", e)
 
     def _resume(self) -> str | None:
         """Start the movement loop again from the measured pose and the speech wobble; return what failed."""
