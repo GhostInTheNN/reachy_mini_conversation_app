@@ -32,7 +32,9 @@ def _deps(board: TimerBoard | None) -> ToolDependencies:
 def _announcer(board: TimerBoard) -> list[str]:
     said: list[str] = []
 
-    async def announce(text: str) -> bool:
+    async def announce(text: str, still_wanted: Any) -> bool:
+        if not still_wanted():
+            return False
         said.append(text)
         return True
 
@@ -270,3 +272,46 @@ async def test_an_announcement_waits_out_a_personality_switch(monkeypatch: Any) 
     handler._nfc_transition = False
     assert await asyncio.wait_for(task, 1.0)
     handler._safe_response_create.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fast_time")
+async def test_a_ringing_timer_stays_listed_and_can_still_be_cancelled(monkeypatch: Any) -> None:
+    """Ended but not yet announced (the user is speaking), it is listed as ringing; cancelled then, it stays quiet."""
+    monkeypatch.setattr(hf_mod, "_ANNOUNCE_POLL_S", 0.01)
+    board = TimerBoard()
+    handler = _handler(board)
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock()
+    handler._safe_response_create = AsyncMock()  # type: ignore[method-assign]
+    handler._server_speech = True  # the user is talking: the announcement waits
+    await SetTimer()(_deps(board), seconds=20, label="the tea")
+    await asyncio.sleep(0.1)
+
+    listed = await ListTimers()(_deps(board))
+    assert listed["timers"][0]["status"].startswith("ringing")
+    assert (await CancelTimer()(_deps(board), timer="tea"))["status"] == "cancelled"
+    handler._server_speech = False
+    await asyncio.sleep(0.1)
+
+    handler.connection.conversation.item.create.assert_not_awaited()
+    handler._safe_response_create.assert_not_awaited()
+    assert (await ListTimers()(_deps(board)))["status"] == "no timers running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fast_time")
+async def test_an_announced_timer_leaves_the_list() -> None:
+    """Once spoken, the timer is gone; while the announcer works, it is still there, ringing."""
+    board = TimerBoard()
+    seen: list[list[str]] = []
+
+    async def announce(_text: str, still_wanted: Any) -> bool:
+        seen.append([str(timer.describe().get("status", "")) for timer in board.timers()])
+        return bool(still_wanted())
+
+    board.set_announcer(announce)
+    await SetTimer()(_deps(board), seconds=10)
+    await asyncio.sleep(0.1)
+    assert seen and seen[0][0].startswith("ringing")
+    assert board.timers() == []

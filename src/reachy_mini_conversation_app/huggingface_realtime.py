@@ -1114,24 +1114,25 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._mark_activity("say")
         await self._safe_response_create()
 
-    async def announce(self, text: str) -> bool:
+    async def announce(self, text: str, still_wanted: Callable[[], bool] = lambda: True) -> bool:
         """Have the robot tell the user about a background event (a timer ending) on its own, out loud.
 
         Waits for a session (and the end of an NFC personality switch), for the user to stop speaking and for the
         reply in progress, then adds the event to the conversation and asks for a reply. Speaker output is not
         gated by the microphone, so this plays with the microphone muted. Returns False if no session came up in
-        time, or a newer handler took over announcing, which the board then hands the event to.
+        time, or a newer handler took over announcing, which the board then hands the event to, or the event is
+        no longer ``still_wanted()`` (a timer cancelled while it rang), checked last just before it is added.
         """
         deadline = time.monotonic() + _ANNOUNCE_SESSION_WAIT_S
         while self.connection is None or self._nfc_transition:
-            if time.monotonic() >= deadline or self._announcer_replaced():
+            if time.monotonic() >= deadline or self._announcer_replaced() or not still_wanted():
                 return False
             await asyncio.sleep(_ANNOUNCE_POLL_S)
         deadline = time.monotonic() + _ANNOUNCE_SPEECH_WAIT_S
         while (self._local_speech or self._server_speech) and time.monotonic() < deadline:
             await asyncio.sleep(_ANNOUNCE_POLL_S)
         await self._wait_for_response_done_before_tool_result()
-        if self.connection is None or self._nfc_transition or self._announcer_replaced():
+        if self.connection is None or self._nfc_transition or self._announcer_replaced() or not still_wanted():
             return False
         await self.connection.conversation.item.create(
             item={

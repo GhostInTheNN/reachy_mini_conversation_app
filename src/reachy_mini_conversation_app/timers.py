@@ -4,6 +4,9 @@ Timers live in memory, on the app's event loop: they outlast a reconnect of the 
 session's background tools, and are lost when the app stops. When one ends, the board hands its announcement to
 the announcer the active conversation handler registered, which starts a reply on its own, whether or not anyone
 is talking and whether or not the microphone is muted.
+
+A timer that has ended stays listed, ringing, until it has been announced, and can still be cancelled then: the
+announcer asks whether it is still wanted just before it speaks.
 """
 
 from __future__ import annotations
@@ -19,7 +22,8 @@ logger = logging.getLogger(__name__)
 MAX_TIMERS = 10
 MAX_SECONDS = 24 * 3600
 
-Announcer = Callable[[str], Awaitable[bool]]
+# announcer(text, still_wanted) -> whether it spoke; it checks still_wanted() just before it speaks.
+Announcer = Callable[[str, Callable[[], bool]], Awaitable[bool]]
 _sleep = asyncio.sleep  # tests make time pass faster
 
 
@@ -45,6 +49,8 @@ class Timer:
     seconds: float
     ends_at: float  # time.monotonic()
     task: asyncio.Task[None] | None = field(default=None, repr=False)
+    ringing: bool = False  # ended, not announced yet
+    cancelled: bool = False
 
     def remaining(self, now: float | None = None) -> float:
         """Return the seconds left."""
@@ -52,12 +58,15 @@ class Timer:
 
     def describe(self, now: float | None = None) -> dict[str, object]:
         """Return the timer for the model."""
-        return {
+        described: dict[str, object] = {
             "id": self.id,
             "label": self.label,
             "duration": describe_duration(self.seconds),
             "remaining": describe_duration(self.remaining(now)),
         }
+        if self.ringing:
+            described["status"] = "ringing: finished, about to be announced"
+        return described
 
     def announcement(self) -> str:
         """Return what the robot is told when the timer ends."""
@@ -108,24 +117,33 @@ class TimerBoard:
         return by_id or [timer for timer in self.timers() if wanted in timer.label.lower()]
 
     def cancel(self, timers: list[Timer]) -> None:
-        """Stop ``timers`` without announcing them."""
+        """Stop ``timers`` without announcing them, a ringing one included."""
         for timer in timers:
-            if self._timers.pop(timer.id, None) is not None and timer.task is not None:
+            if self._timers.pop(timer.id, None) is None:
+                continue
+            timer.cancelled = True  # a ringing timer's announcer sees it before it speaks
+            if not timer.ringing and timer.task is not None:
                 timer.task.cancel()
-                logger.info("Timer %s cancelled", timer.id)
+            logger.info("Timer %s cancelled%s", timer.id, " while ringing" if timer.ringing else "")
 
     async def _run(self, timer: Timer) -> None:
         await _sleep(timer.seconds)
-        self._timers.pop(timer.id, None)
+        timer.ringing = True
         text = timer.announcement()
         logger.info("Timer %s finished: %s", timer.id, text)
-        tried: list[Announcer] = []
-        while (announcer := self._announcer) is not None and announcer not in tried:
-            # A handler replaced while it waited for a session gives up: the one that took over tries next.
-            tried.append(announcer)
-            try:
-                if await announcer(text):
-                    return
-            except Exception as e:
-                logger.error("Announcing timer %s failed: %s", timer.id, e)
-        logger.warning("Timer %s could not be announced: %s", timer.id, text)
+        try:
+            tried: list[Announcer] = []
+            while not timer.cancelled and (announcer := self._announcer) is not None and announcer not in tried:
+                # A handler replaced while it waited for a session gives up: the one that took over tries next.
+                tried.append(announcer)
+                try:
+                    if await announcer(text, lambda: not timer.cancelled):
+                        return
+                except Exception as e:
+                    logger.error("Announcing timer %s failed: %s", timer.id, e)
+            if timer.cancelled:
+                logger.info("Timer %s was cancelled before it was announced", timer.id)
+            else:
+                logger.warning("Timer %s could not be announced: %s", timer.id, text)
+        finally:
+            self._timers.pop(timer.id, None)
