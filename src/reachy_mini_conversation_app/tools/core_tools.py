@@ -13,7 +13,7 @@ from pathlib import Path
 from dataclasses import field, dataclass
 
 from reachy_mini import ReachyMini
-from reachy_mini_conversation_app.config import config, list_tool_module_names
+from reachy_mini_conversation_app.config import config, disabled_tool_names, list_tool_module_names
 from reachy_mini_conversation_app.mcp_client import McpToolTimeoutError, McpToolInvocationError
 from reachy_mini_conversation_app.tool_spaces import build_remote_client, read_installed_tool_spaces
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
@@ -95,7 +95,7 @@ class Tool(abc.ABC):
 
 
 ALL_TOOLS: Dict[str, Tool] = {}
-_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None, bool] | None = None
+_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None, bool, frozenset[str]] | None = None
 _TOOLS_INSTANCE_PATH: str | Path | None = None
 _LOADED_TOOL_CLASS_CACHE: Dict[tuple[str, str], List[type[Tool]]] = {}
 _REMOTE_TOOL_RETRY_DELAY_S = 0.25
@@ -308,7 +308,7 @@ def _build_tool_registry(
 
 def _tool_registry_signature(
     instance_path: str | Path | None,
-) -> tuple[str, str, str | None, bool, str | None, bool]:
+) -> tuple[str, str, str | None, bool, str | None, bool, frozenset[str]]:
     """Return the runtime inputs that determine the active tool registry."""
     return (
         config.REACHY_MINI_CUSTOM_PROFILE or "default",
@@ -317,6 +317,7 @@ def _tool_registry_signature(
         bool(config.AUTOLOAD_EXTERNAL_TOOLS),
         _normalize_signature_path(instance_path),
         _ACCESSORY_PERSONALITY_TOOL_AVAILABLE,
+        disabled_tool_names(),
     )
 
 
@@ -353,6 +354,13 @@ def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
                 len(extra_tools),
                 extra_tools,
             )
+
+    # Switched off by configuration: never offered, whichever profile, saved tool list or personality lists them.
+    disabled = disabled_tool_names()
+    skipped = [name for name in tool_names if name in disabled]
+    if skipped:
+        logger.info("Not offering tools switched off by configuration: %s", skipped)
+        tool_names = [name for name in tool_names if name not in disabled]
 
     logger.info("Found %d tools to load: %s", len(tool_names), tool_names)
     return tool_names
@@ -474,6 +482,9 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
             loaded_tool_classes,
             extra_tools=remote_tools,
         )
+        # Also by registered name, in case a tool module registers one under another file name.
+        disabled = disabled_tool_names()
+        tools = {name: tool for name, tool in tools.items() if name not in disabled}
         ALL_TOOLS = tools
         _TOOLS_SIGNATURE = signature
 

@@ -94,6 +94,9 @@ REALTIME_API_KEY_ENV = "REALTIME_API_KEY"
 REALTIME_TRANSCRIPTION_LANGUAGE_ENV = "REALTIME_TRANSCRIPTION_LANGUAGE"
 MEMORY_ENABLED_ENV = "REACHY_MINI_MEMORY_ENABLED"
 CAMERA_ENABLED_ENV = "REACHY_MINI_CAMERA_ENABLED"
+FACE_FOLLOWING_ENABLED_ENV = "FACE_FOLLOWING_ENABLED"
+# The tool that turns on face following; never offered while FACE_FOLLOWING_ENABLED is false.
+FACE_FOLLOWING_TOOL_NAME = "head_tracking"
 INSTANCE_PATH_ENV = "REACHY_MINI_INSTANCE_PATH"
 HF_LOCAL_CONNECTION_MODE = "local"
 HF_DEPLOYED_CONNECTION_MODE = "deployed"
@@ -156,6 +159,13 @@ def _env_flag(name: str, default: bool = False) -> bool:
 # gestures.py); "every_sentence" also fills sentences the model leaves without a gesture with a calm move.
 GESTURES_LEVELS = ("when_necessary", "when_sure", "when_unsure", "every_sentence")
 DEFAULT_GESTURES_LEVEL = "when_sure"
+
+
+def disabled_tool_names() -> frozenset[str]:
+    """Return the tools that configuration switches off, whatever profile or saved tool list enables them."""
+    if config.FACE_FOLLOWING_ENABLED:
+        return frozenset()
+    return frozenset({FACE_FOLLOWING_TOOL_NAME})
 
 
 def normalize_gestures_level(value: object) -> str | None:
@@ -382,6 +392,8 @@ class Config:
     LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
     GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     GESTURES_LEVEL = _env_gestures_level()
+    # Face following (the head_tracking tool); false removes it everywhere.
+    FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
     # Optional bearer for HF_REALTIME_CONNECTION_MODE=local; HF_TOKEN is used when unset.
     REALTIME_API_KEY = os.getenv(REALTIME_API_KEY_ENV)
@@ -505,6 +517,7 @@ def refresh_runtime_config_from_env() -> None:
     config.LOCAL_BARGE_IN_ENABLED = _env_flag("LOCAL_BARGE_IN_ENABLED", default=True)
     config.GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     config.GESTURES_LEVEL = _env_gestures_level()
+    config.FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
 
 
 # Files the app writes into its instance directory, migrated once when the

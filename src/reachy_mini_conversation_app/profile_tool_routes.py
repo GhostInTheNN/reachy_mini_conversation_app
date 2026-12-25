@@ -7,7 +7,7 @@ from pathlib import Path
 from collections.abc import Callable
 
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
-from reachy_mini_conversation_app.config import LOCKED_PROFILE, config
+from reachy_mini_conversation_app.config import LOCKED_PROFILE, config, disabled_tool_names
 from reachy_mini_conversation_app.personality import AvailableTool, list_personalities, available_tool_catalog
 from reachy_mini_conversation_app.profile_store import (
     DEFAULT_PROFILE_NAME,
@@ -67,6 +67,9 @@ def _profile_tool_payload(
 ) -> dict[str, object]:
     active_profile = canonical_profile_name(config.REACHY_MINI_CUSTOM_PROFILE)
     available_ids = {tool["id"] for tool in available_tools}
+    # A tool switched off by configuration is hidden, not shown as a selection that cannot be made.
+    disabled = disabled_tool_names()
+    enabled_tools = [tool_id for tool_id in enabled_tools if tool_id not in disabled]
     return {
         "profile": profile_name,
         "is_active": profile_name == active_profile,

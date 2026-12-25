@@ -50,6 +50,7 @@ from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.move import Move
 from reachy_mini.utils.interpolation import compose_world_offset, linear_pose_interpolation
+from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.dance_emotion_moves import DanceQueueMove, EmotionQueueMove
 
 
@@ -383,6 +384,14 @@ class SettleMove(Move):  # type: ignore
         )
         antennas = (1.0 - eased) * self._start_antennas + eased * np.asarray(REST_ANTENNAS)
         return head, antennas, body_yaw
+
+
+def _face_following_allowed() -> bool:
+    """Return False, logging why, while face following is switched off by configuration."""
+    if config.FACE_FOLLOWING_ENABLED:
+        return True
+    logger.info("Face following is switched off (FACE_FOLLOWING_ENABLED=false); not starting it")
+    return False
 
 
 class BodyGotoMove(Move):  # type: ignore
@@ -759,6 +768,8 @@ class MovementManager:
         """
         if enabled and self._parking:
             return
+        if enabled and not _face_following_allowed():
+            return
         self._command_queue.put(("set_head_tracking", enabled))
 
     def set_speaking(self, speaking: bool) -> None:
@@ -859,7 +870,7 @@ class MovementManager:
                 self._antenna_unfreeze_blend = 0.0
             self.state.update_activity()
         elif command == "set_head_tracking":
-            enabled = bool(payload)
+            enabled = bool(payload) and _face_following_allowed()
             if enabled and not self._head_tracking and self._body_turned_or_turning():
                 # Following a face moves the head toward the face and the kinematics drag the body after it:
                 # turn the body back to front first, then start following.
@@ -886,14 +897,19 @@ class MovementManager:
                 elif not speaking:
                     self._track_anchor = None
                     self._handoff_until = current_time + HANDOFF_SECONDS
-                    self.current_robot.start_head_tracking(weight=1.0)
+                    if _face_following_allowed():
+                        self.current_robot.start_head_tracking(weight=1.0)
+                    else:
+                        self._set_head_tracking_now(False)
             except Exception as e:
                 logger.warning("Head-tracking speaking handoff failed: %s", e)
         else:
             logger.warning("Unknown command received by MovementManager: %s", command)
 
     def _set_head_tracking_now(self, enabled: bool) -> None:
-        """Start or stop daemon face following."""
+        """Start or stop daemon face following; starting is refused while it is switched off by configuration."""
+        if enabled and not _face_following_allowed():
+            enabled = False
         if self._head_tracking == enabled:
             return
         self._head_tracking = enabled

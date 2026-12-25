@@ -11,6 +11,7 @@ from reachy_mini_conversation_app.config import (
     USER_PERSONALITIES_DIRNAME,
     config,
     get_default_voice,
+    disabled_tool_names,
     list_tool_module_names,
 )
 from reachy_mini_conversation_app.tool_spaces import read_installed_tool_spaces
@@ -78,6 +79,8 @@ def available_tool_catalog() -> list[AvailableTool]:
     catalog: dict[str, AvailableTool] = {}
     excluded_modules = {"__init__", "core_tools", "background_tool_manager", "tool_constants"}
     excluded_modules.update(tool.value for tool in SystemTool)
+    disabled = disabled_tool_names()  # switched off by configuration: not offered as a choice at all
+    excluded_modules.update(disabled)
     for tool_name in list_tool_module_names(Path(__file__).parent / "tools"):
         if tool_name in excluded_modules:
             continue
@@ -89,6 +92,8 @@ def available_tool_catalog() -> list[AvailableTool]:
         }
 
     for tool_name in list_tool_module_names(config.TOOLS_DIRECTORY):
+        if tool_name in disabled:
+            continue
         catalog[tool_name] = {
             "id": tool_name,
             "kind": "external",
@@ -99,6 +104,8 @@ def available_tool_catalog() -> list[AvailableTool]:
     try:
         for space in read_installed_tool_spaces(config.INSTANCE_PATH).spaces:
             for tool in space.tools:
+                if tool.local_name in disabled:
+                    continue
                 catalog[tool.local_name] = {
                     "id": tool.local_name,
                     "kind": "tool_space",

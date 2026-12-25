@@ -1,6 +1,7 @@
 import logging
 from typing import Any, Dict
 
+from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 
@@ -32,5 +33,8 @@ class HeadTracking(Tool):
         """Toggle head tracking."""
         enabled = bool(kwargs.get("enabled", True))
         logger.info("Tool call: head_tracking enabled=%s", enabled)
+        if enabled and not config.FACE_FOLLOWING_ENABLED:
+            # Not offered while switched off; refuse here too in case it is called anyway.
+            return {"status": "face following is switched off on this robot"}
         deps.movement_manager.set_head_tracking(enabled)
         return {"status": "following" if enabled else "stopped following"}
