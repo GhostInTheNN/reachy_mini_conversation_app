@@ -1130,6 +1130,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         time, or a newer handler took over announcing, which the board then hands the event to, or the event is
         no longer ``still_wanted()`` (a timer cancelled while it rang), checked last just before it is added.
         """
+        if self._finishing_speech:
+            return False  # the goodbye is playing and the app stops next: nothing more is said
         deadline = time.monotonic() + _ANNOUNCE_SESSION_WAIT_S
         while self.connection is None or self._nfc_transition:
             if time.monotonic() >= deadline or self._announcer_replaced() or not still_wanted():
@@ -1139,7 +1141,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         while (self._local_speech or self._server_speech) and time.monotonic() < deadline:
             await asyncio.sleep(_ANNOUNCE_POLL_S)
         await self._wait_for_response_done_before_tool_result()
-        if self.connection is None or self._nfc_transition or self._announcer_replaced() or not still_wanted():
+        if (
+            self.connection is None
+            or self._nfc_transition
+            or self._finishing_speech
+            or self._announcer_replaced()
+            or not still_wanted()
+        ):
             return False
         await self.connection.conversation.item.create(
             item={

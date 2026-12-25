@@ -315,3 +315,22 @@ async def test_an_announced_timer_leaves_the_list() -> None:
     await asyncio.sleep(0.1)
     assert seen and seen[0][0].startswith("ringing")
     assert board.timers() == []
+
+
+@pytest.mark.asyncio
+async def test_no_announcement_after_the_goodbye(monkeypatch: Any) -> None:
+    """Once the robot says goodbye before stopping, a timer ending is not announced, even one already waiting."""
+    monkeypatch.setattr(hf_mod, "_ANNOUNCE_POLL_S", 0.01)
+    handler = _handler()
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock()
+    handler._safe_response_create = AsyncMock()  # type: ignore[method-assign]
+    handler._server_speech = True
+    waiting = asyncio.create_task(handler.announce("done"))
+    await asyncio.sleep(0.03)
+    handler._finishing_speech = True
+    handler._server_speech = False
+
+    assert not await asyncio.wait_for(waiting, 1.0)
+    assert not await handler.announce("done again")
+    handler.connection.conversation.item.create.assert_not_awaited()
