@@ -35,6 +35,10 @@ class Camera(Tool):
         "required": ["question"],
     }
 
+    def wakes_robot(self, args: Dict[str, Any]) -> bool:
+        """Return True: asleep, the head faces the floor, so the robot gets up to look."""
+        return True
+
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
         """Take a picture with the camera and return the base64-encoded JPEG."""
         question = (kwargs.get("question") or "").strip()

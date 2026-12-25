@@ -535,6 +535,28 @@ def test_every_tool_that_moves_the_robot_wakes_it() -> None:
 
 
 @pytest.mark.asyncio
+async def test_the_camera_gets_a_napping_robot_up_to_look(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Asleep, the head faces the floor: a picture wakes the robot first, unless asked with the nap."""
+    from reachy_mini_conversation_app.tools.camera import Camera
+
+    deps, nap = _napping_deps()
+    deps.camera_enabled = True
+    deps.reachy_mini.media.get_frame_jpeg.return_value = b"jpeg"
+    monkeypatch.setattr(core_tools, "get_tools", lambda: {"camera": Camera()})
+
+    result = await core_tools.dispatch_tool_call("camera", '{"question": "what do you see?"}', deps)
+    assert "b64_im" in result
+    nap.wake.assert_called_once()
+
+    nap.wake.reset_mock()
+    nap.napping = True
+    nap.lying_down.return_value = True
+    result = await core_tools.dispatch_tool_call("camera", '{"question": "what do you see?"}', deps)
+    assert "lying down for a nap" in result["status"]
+    nap.wake.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_nap_and_wake_up_tools_call_the_controller() -> None:
     """The tools hand over to the nap controller, off the event loop."""
     nap = MagicMock()
