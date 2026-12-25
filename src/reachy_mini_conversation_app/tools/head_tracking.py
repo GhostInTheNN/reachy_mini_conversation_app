@@ -31,8 +31,8 @@ class HeadTracking(Tool):
     }
 
     def wakes_robot(self, args: Dict[str, Any]) -> bool:
-        """Return True only to start following: stopping leaves a nap alone."""
-        return bool(args.get("enabled", True))
+        """Return True only to start following, where it is switched on: anything else leaves a nap alone."""
+        return bool(args.get("enabled", True)) and config.FACE_FOLLOWING_ENABLED
 
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
         """Toggle head tracking."""

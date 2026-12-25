@@ -520,6 +520,17 @@ async def test_stopping_face_following_while_napping_does_not_wake_and_sticks(mo
         manager.stop(reset_to_neutral=False)
 
 
+def test_asking_to_follow_where_following_is_switched_off_does_not_wake(monkeypatch: pytest.MonkeyPatch) -> None:
+    """head_tracking only refuses there: no reason to get up for it."""
+    from reachy_mini_conversation_app.tools.head_tracking import HeadTracking
+
+    monkeypatch.setattr(moves.config, "FACE_FOLLOWING_ENABLED", False)
+    assert not HeadTracking().wakes_robot({"enabled": True})
+    monkeypatch.setattr(moves.config, "FACE_FOLLOWING_ENABLED", True)
+    assert HeadTracking().wakes_robot({"enabled": True})
+    assert not HeadTracking().wakes_robot({"enabled": False})
+
+
 def test_every_tool_that_moves_the_robot_wakes_it() -> None:
     """The built-in motion tools are marked; nap, wake_up and go_to_sleep handle the nap themselves."""
     from reachy_mini_conversation_app.tools.dance import Dance
