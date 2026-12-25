@@ -448,9 +448,15 @@ class BodyGotoMove(PlannedMove):
         min_duration: float = 1.0,
         sets_home: bool = False,
         hold_seconds: float = 0.0,
+        head_deg_per_s: float | None = None,
     ) -> None:
-        """Plan the move; ``begin`` resolves it when it starts."""
+        """Plan the move; ``begin`` resolves it when it starts.
+
+        With ``head_deg_per_s``, the move also takes long enough for the head's rotation, from where it is when
+        the move starts, to average that speed.
+        """
         self.body_target = body_target
+        self.head_deg_per_s = head_deg_per_s
         self.head_in_body = None if head_in_body is None else np.asarray(head_in_body, dtype=np.float64)
         self.target_antennas = antennas
         self.min_duration = float(min_duration)
@@ -480,6 +486,10 @@ class BodyGotoMove(PlannedMove):
         )
         turn_degrees = abs(float(np.degrees(target - start_body_yaw)))
         self._duration = max(self.min_duration, turn_degrees / BODY_TURN_DEG_PER_S)
+        if self.head_deg_per_s:
+            relative = self._start_head_in_body[:3, :3].T @ self._end_head_in_body[:3, :3]
+            head_degrees = float(np.degrees(np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0))))
+            self._duration = max(self._duration, head_degrees / self.head_deg_per_s)
 
     @property
     def target_body_yaw(self) -> float:

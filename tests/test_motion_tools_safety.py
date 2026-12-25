@@ -16,7 +16,7 @@ from reachy_mini_conversation_app.moves import (
     MAX_RELATIVE_HEAD_YAW,
     head_yaw,
 )
-from reachy_mini_conversation_app.tools.look import HOLD_SECONDS, Look
+from reachy_mini_conversation_app.tools.look import HOLD_SECONDS, LOOK_DEG_PER_S, Look
 from reachy_mini_conversation_app.tools.nod_yes import NodYes
 from reachy_mini_conversation_app.tools.antennas import DROOPY, PERKED, CURIOUS, MoveAntennas
 from reachy_mini_conversation_app.tools.shake_no import ShakeNo
@@ -104,6 +104,24 @@ async def test_a_move_queued_during_the_hold_cuts_it_short() -> None:
     trace = rig.run(1.5, trace)
     trace.assert_safe()
     assert _relative_yaw_deg(rig) == pytest.approx(-30.0, abs=1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_deg", BODIES)
+async def test_a_look_from_one_side_to_the_other_keeps_its_pace(body_deg: float) -> None:
+    """A look across, cutting the hold of a look to the other side, is paced by the whole swing, not its end."""
+    rig = Rig(FakeRobot(body_deg))
+    await Look()(_deps(rig), yaw=-45)
+    rig.run(2.5)
+    start = len(rig.robot.heads)
+    await Look()(_deps(rig), yaw=45)
+    trace = rig.run(4.0)
+    trace.assert_safe()
+    speeds = _rotation_speeds_deg(rig.robot.heads[start:])
+    # Minimum-jerk peaks at 1.875 times its average speed.
+    assert speeds.max() < 1.875 * LOOK_DEG_PER_S * 1.1
+    assert _relative_yaw_deg(rig) == pytest.approx(45.0, abs=1.5)
+    assert np.ptp(trace.degrees()) < 0.5
 
 
 @pytest.mark.asyncio

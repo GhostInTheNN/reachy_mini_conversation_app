@@ -93,10 +93,15 @@ class Look(Tool):
             # Tilted, the head reads more yaw than posed: it is turned in to stay clear of drawing the body along.
             head_in_body = bound_head_in_body(create_head_pose(0, 0, 0, roll, -pitch, yaw, degrees=True))
             seconds = max(deps.motion_duration_s, max(abs(yaw), abs(pitch), abs(roll)) / LOOK_DEG_PER_S)
-            # The body keeps facing where it does: the look is planned from it when the move starts.
+            # The body keeps facing where it does: the look is planned from it when the move starts, and paced by
+            # how far the head turns from where it is then (a look from one side to the other takes longer).
             movement_manager.queue_move(
                 BodyGotoMove(
-                    lambda home: home, head_in_body=head_in_body, min_duration=seconds, hold_seconds=HOLD_SECONDS
+                    lambda home: home,
+                    head_in_body=head_in_body,
+                    min_duration=seconds,
+                    hold_seconds=HOLD_SECONDS,
+                    head_deg_per_s=LOOK_DEG_PER_S,
                 )
             )
             movement_manager.set_moving_state(seconds)
