@@ -83,7 +83,19 @@ async def test_units_add_up_and_the_list_shows_the_soonest_first() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "arguments", [{}, {"seconds": 0}, {"hours": 25}, {"minutes": -1}, {"seconds": True}, {"minutes": "ten"}]
+    "arguments",
+    [
+        {},
+        {"seconds": 0},
+        {"hours": 25},
+        {"minutes": -1},
+        {"seconds": True},
+        {"minutes": "ten"},
+        {"seconds": float("nan")},
+        {"hours": float("inf")},
+        {"hours": 1e308},
+        {"hours": 1e300, "minutes": 1e300},
+    ],
 )
 async def test_a_timer_outside_the_limits_is_refused(arguments: dict[str, Any]) -> None:
     """Nothing, negative, non-numbers and more than a day are refused."""

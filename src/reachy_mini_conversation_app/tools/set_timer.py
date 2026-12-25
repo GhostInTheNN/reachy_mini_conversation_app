@@ -43,6 +43,9 @@ class SetTimer(Tool):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or value < 0:
                 return {"error": f"{unit} must be a number, 0 or more"}
             total += float(value) * factor
+        if not np.isfinite(total) or total > MAX_SECONDS:
+            # Checked before rounding: a huge value would overflow it.
+            return {"error": f"a timer runs up to {describe_duration(MAX_SECONDS)}"}
         label = str(kwargs.get("label") or "").strip()[:80]
         logger.info("Tool call: set_timer seconds=%.0f label=%s", total, label)
         if deps.timers is None:
