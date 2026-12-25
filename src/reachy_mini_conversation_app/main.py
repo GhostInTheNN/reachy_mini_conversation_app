@@ -132,6 +132,7 @@ def run(
     )
     from reachy_mini_conversation_app.timers import TimerBoard
     from reachy_mini_conversation_app.napping import NapController
+    from reachy_mini_conversation_app.local_time import apply_process_timezone
     from reachy_mini_conversation_app.settings_store import load_settings_into_runtime
     from reachy_mini_conversation_app.startup_settings import load_startup_settings_into_runtime
 
@@ -146,6 +147,8 @@ def run(
             env_path = Path(instance_path) / ".env"
             if env_path.exists():
                 load_dotenv(dotenv_path=str(env_path), override=True)
+                # A TZ set there reaches the C library only on tzset(): log timestamps follow it from here on.
+                apply_process_timezone()
                 refresh_runtime_config_from_env()
                 logger.info("Loaded instance configuration from %s", env_path)
         except Exception as e:

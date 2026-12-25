@@ -221,3 +221,26 @@ async def test_a_tz_set_after_start_is_followed_without_tzset(monkeypatch: pytes
     assert result["timezone"] == "America/New_York"
     assert result["time"] == "08:00"  # 12:00 UTC in July
     assert result["utc_offset_minutes"] == -240
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="time.tzset is not on Windows")
+def test_applying_the_process_timezone_moves_log_timestamps_to_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After the instance .env sets TZ, logging's local time (time.localtime) follows it once applied."""
+    import logging
+
+    try:
+        monkeypatch.setenv("TZ", "UTC")
+        local_time_module.apply_process_timezone()
+        monkeypatch.setenv("TZ", "Asia/Tokyo")  # set late, as load_dotenv(override=True) does
+        assert time.localtime().tm_gmtoff == 0  # the C library has not read it yet
+
+        local_time_module.apply_process_timezone()
+
+        assert time.localtime().tm_gmtoff == 9 * 3600
+        record = logging.LogRecord("x", logging.INFO, __file__, 1, "m", None, None)
+        stamp = logging.Formatter("%(asctime)s").format(record)
+        assert stamp.startswith(time.strftime("%Y-%m-%d %H", time.localtime(record.created)))
+        assert time.localtime(record.created).tm_hour == (time.gmtime(record.created).tm_hour + 9) % 24
+    finally:
+        monkeypatch.undo()
+        time.tzset()

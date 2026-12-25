@@ -18,6 +18,13 @@ _LOCALTIME_PATH = Path("/etc/localtime")
 _TIMEZONE_FILE_PATH = Path("/etc/timezone")
 
 
+def apply_process_timezone() -> None:
+    """Have the C library read ``TZ`` again, after the instance ``.env`` set it: log timestamps follow it."""
+    tzset = getattr(time, "tzset", None)  # not on Windows
+    if tzset is not None:
+        tzset()
+
+
 def load_timezone(name: str) -> ZoneInfo | None:
     """Return the IANA timezone with this name, or None when it is unknown."""
     try:
