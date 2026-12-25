@@ -10,8 +10,8 @@ The SDK's sleep and wake moves play a sound the microphone would hear: it could 
 transcribed as the user and wake the robot. The microphone input is held shut while they play (``mic_held``), apart
 from the user's own mute, and open again for the nap itself, so a turn still wakes the robot.
 
-The robot wakes when the user speaks to it again, when the microphone is unmuted (a wakeword service does this),
-with the ``wake_up`` tool, and before any tool that moves it runs (see ``Tool.wakes_robot``). A moving tool called
+The robot wakes when the user has spoken to it again (once the turn is transcribed, so the microphone hold of
+the wake never drops the request), with the ``wake_up`` tool, and before any tool that moves it runs (see ``Tool.wakes_robot``). A moving tool called
 with the request for the nap (while it goes down, or within ``NAP_SETTLE_S``) is skipped instead.
 """
 
@@ -70,8 +70,8 @@ class NapController:
         self._lock = threading.Lock()
         self._napping = False
         self._closed = False
-        # Up again, but the movement loop would not start: still ``napping``, so the next wake trigger (a turn, an
-        # unmute, a moving tool) retries starting it.
+        # Up again, but the movement loop would not start: still ``napping``, so the next wake trigger (a turn, a
+        # moving tool, wake_up) retries starting it.
         self._up_but_stopped = False
         self._nap_settled_at: float | None = None
         # The microphone input gate: shut while a move plays, and until its sound has played out.
@@ -210,13 +210,6 @@ class NapController:
             self._up_but_stopped = False
             self._nap_settled_at = None
             return {"status": "awake"}
-
-    def wake_in_background(self, reason: str) -> None:
-        """Wake from a nap on a worker thread; does nothing when awake."""
-        if not self._napping or self._closed:
-            return
-        logger.info("Waking from a nap: %s", reason)
-        threading.Thread(target=self.wake, name="nap-wake", daemon=True).start()
 
     def close(self) -> None:
         """Refuse naps and wakes from now on (the app is stopping); waits for one in progress to finish.

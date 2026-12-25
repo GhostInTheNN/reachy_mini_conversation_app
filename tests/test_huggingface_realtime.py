@@ -3011,6 +3011,38 @@ async def test_a_user_turn_wakes_a_napping_robot(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_request_after_the_wakeword_wakes_the_robot_then_its_reply_plays(monkeypatch: Any) -> None:
+    """The unmute leaves the robot down; the finished turn wakes it, with the mic held, and the reply plays after."""
+    pcm = np.array([1, 2, 3, 4], dtype=np.int16)
+    delta = base64.b64encode(pcm.tobytes()).decode("utf-8")
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("input_audio_buffer.speech_started", item_id="u2"),
+            _FakeEvent("input_audio_buffer.speech_stopped", item_id="u2"),
+            _FakeEvent(
+                "conversation.item.input_audio_transcription.completed", transcript="what time is it", item_id="u2"
+            ),
+            _FakeEvent("response.output_audio.delta", delta=delta),
+        ),
+    )
+    nap = _napping(handler, began_at=time.monotonic() - 10.0)
+    frames_at_wake: list[int] = []
+
+    def wake() -> dict[str, str]:
+        frames_at_wake.append(sum(isinstance(item, tuple) for item in list(handler.output_queue._queue)))  # type: ignore[attr-defined]
+        nap.napping = False
+        return {"status": "awake"}
+
+    nap.wake.side_effect = wake
+
+    await handler._run_realtime_session()
+
+    assert frames_at_wake == [0]  # up before any of the reply was queued to play
+    assert len([item for item in _drain(handler) if isinstance(item, tuple)]) == 1
+
+
+@pytest.mark.asyncio
 async def test_the_turn_that_asked_for_the_nap_does_not_wake_it(monkeypatch: Any) -> None:
     """A transcript of speech that began before the nap, or an empty one, leaves the robot napping."""
     handler = _session_handler(
@@ -3045,7 +3077,7 @@ async def test_a_typed_turn_wakes_a_napping_robot_before_it_is_sent() -> None:
 
 @pytest.mark.asyncio
 async def test_a_typed_turn_during_the_wake_still_gets_its_reply() -> None:
-    """A turn typed while the robot gets up (an unmute woke it) waits for the wake, then is sent and answered."""
+    """A turn typed while the robot gets up (a moving tool woke it) waits for the wake, then is sent and answered."""
     import threading
 
     from body_rig import FakeRobot
@@ -3073,7 +3105,7 @@ async def test_a_typed_turn_during_the_wake_still_gets_its_reply() -> None:
     handler.connection.conversation.item.create = AsyncMock()
     handler._safe_response_create = AsyncMock()  # type: ignore[method-assign]
 
-    nap.wake_in_background("the microphone was unmuted")
+    threading.Thread(target=nap.wake, daemon=True).start()  # a moving tool woke it
     assert await asyncio.to_thread(getting_up.wait, 2.0)
     await handler.say("are you awake?")
 
