@@ -87,6 +87,18 @@ def test_get_time_has_no_network_access() -> None:
 
 
 @pytest.mark.asyncio
+async def test_get_time_names_a_zone_in_the_posix_or_right_tree_plainly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """/etc/localtime linked into zoneinfo/posix/ or zoneinfo/right/ still reads Europe/Zurich."""
+    _host_timezone(monkeypatch, "UTC")
+    for tree in ("posix", "right"):
+        _link_localtime(monkeypatch, tmp_path / tree, f"{tree}/Europe/Zurich")
+        result = await get_time_module.GetTime()(_deps())
+        assert result["timezone"] == "Europe/Zurich"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("host_timezone", ["UTC", "Europe/London"])
 async def test_get_time_reads_the_local_timezone_from_etc_localtime(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, host_timezone: str

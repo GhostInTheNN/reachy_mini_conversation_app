@@ -31,7 +31,11 @@ def _system_timezone() -> tuple[tzinfo | None, str]:
     except OSError:
         target = ""
     if "zoneinfo/" in target:
-        zone = _load_timezone(target.split("zoneinfo/", 1)[1])
+        name = target.split("zoneinfo/", 1)[1]
+        # The posix/ and right/ trees hold the same zones (right/ counting leap seconds): name them plainly.
+        for tree in ("posix/", "right/"):
+            name = name.removeprefix(tree)
+        zone = _load_timezone(name)
         if zone is not None:
             return zone, zone.key
     try:
