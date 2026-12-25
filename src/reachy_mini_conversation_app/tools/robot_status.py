@@ -9,17 +9,16 @@ from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 logger = logging.getLogger(__name__)
 
-# /wifi and /update are mounted on the daemon root, not under /api, and only on the
-# wireless version -- they answer 404 on a Lite robot.
+# /wifi is mounted on the daemon root, not under /api, and only on the wireless
+# version -- it answers 404 on a Lite robot.
 _DAEMON_STATUS_PATH = "/api/daemon/status"
-_UPDATE_PATH = "/update/available"
 _WIFI_PATH = "/wifi/status"
 _IMU_PATH = "/api/state/imu"
 _INSTALLED_APPS_PATH = "/api/apps/list-available/installed"
 
-# Checking PyPI for a newer release goes over the internet. Listing apps shells out to
-# the apps venv on a 5 s daemon-side budget. The plain local reads stay on the default.
-# There is no Hugging Face sign-in topic: the daemon answers it by calling the Hub.
+# Listing apps shells out to the apps venv on a 5 s daemon-side budget. The plain local
+# reads stay on the default. Nothing here goes over the internet: there is no update
+# check (the daemon asks PyPI for it) and no Hugging Face sign-in topic (it asks the Hub).
 _NETWORK_TIMEOUT_S = 10.0
 
 # Gyroscope magnitude, rad/s, above which the head is considered moving. At rest the
@@ -52,22 +51,9 @@ async def _apps(deps: ToolDependencies) -> dict[str, Any]:
 
 
 async def _software(deps: ToolDependencies) -> dict[str, Any]:
-    """Report the running version and whether a newer release is published."""
+    """Report the running version, read locally from the daemon."""
     status = await _get(deps, _DAEMON_STATUS_PATH)
-    result: dict[str, Any] = {"version": status.get("version") if isinstance(status, dict) else None}
-
-    try:
-        update = await _get(deps, _UPDATE_PATH, timeout_s=_NETWORK_TIMEOUT_S)
-    except DaemonApiError as e:
-        # Lite robots have no update route; a network failure is also not fatal here.
-        result["update_check"] = "unavailable" if e.status_code == 404 else f"failed: {e}"
-        return result
-
-    entry = update.get("update", {}).get("reachy_mini", {}) if isinstance(update, dict) else {}
-    result["update_available"] = entry.get("is_available")
-    # The published version can be *older* than the installed one on a pre-release build.
-    result["published_version"] = entry.get("available_version")
-    return result
+    return {"version": status.get("version") if isinstance(status, dict) else None}
 
 
 async def _wifi(deps: ToolDependencies) -> dict[str, Any]:
@@ -146,7 +132,7 @@ class RobotStatus(Tool):
     name = "robot_status"
     description = (
         "Read Reachy's own status. Topics: 'name' for the robot's configured name, 'software' for the running "
-        "version and whether an update is available, 'wifi' for the IP address and the network it is connected "
+        "version (there is no update check), 'wifi' for the IP address and the network it is connected "
         "to, 'imu' for which way the head is tilted, whether it "
         "is moving, and its temperature, 'apps' for the apps installed on the robot."
     )

@@ -76,43 +76,17 @@ async def test_unknown_topic_is_rejected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_software_reports_version_and_update(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The software topic combines the daemon version with the update check."""
-    _fake_get(
-        monkeypatch,
-        {
-            robot_status_module._DAEMON_STATUS_PATH: {"version": "1.11.0rc1", "state": "running"},
-            robot_status_module._UPDATE_PATH: {
-                "update": {"reachy_mini": {"is_available": False, "available_version": "1.10.0"}}
-            },
-        },
+async def test_software_reports_the_version_without_an_update_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The software topic reads the version locally; the daemon's update check (PyPI) is never asked."""
+    asked = _fake_get(
+        monkeypatch, {robot_status_module._DAEMON_STATUS_PATH: {"version": "1.11.0rc1", "state": "running"}}
     )
 
     result = await robot_status_module.RobotStatus()(_deps(), topic="software")
 
-    assert result == {
-        "topic": "software",
-        "version": "1.11.0rc1",
-        "update_available": False,
-        "published_version": "1.10.0",
-    }
-
-
-@pytest.mark.asyncio
-async def test_software_survives_missing_update_route(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A Lite robot has no /update route, but the version must still be reported."""
-    _fake_get(
-        monkeypatch,
-        {
-            robot_status_module._DAEMON_STATUS_PATH: {"version": "1.11.0rc1", "state": "running"},
-            robot_status_module._UPDATE_PATH: DaemonApiError("nope", status_code=404),
-        },
-    )
-
-    result = await robot_status_module.RobotStatus()(_deps(), topic="software")
-
-    assert result["version"] == "1.11.0rc1"
-    assert result["update_check"] == "unavailable"
+    assert result == {"topic": "software", "version": "1.11.0rc1"}
+    assert asked == [robot_status_module._DAEMON_STATUS_PATH]
+    assert not hasattr(robot_status_module, "_UPDATE_PATH")
 
 
 @pytest.mark.asyncio
