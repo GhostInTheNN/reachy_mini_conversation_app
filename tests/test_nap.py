@@ -10,6 +10,7 @@ import pytest
 from body_rig import FakeRobot, assert_safe_bodies
 
 import reachy_mini_conversation_app.moves as moves
+import reachy_mini_conversation_app.napping as napping
 from reachy_mini_conversation_app.moves import BODY_HOME_LIMIT, MAX_BODY_YAW_SPEED, MovementManager, head_yaw
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.napping import NapController
@@ -75,6 +76,84 @@ def test_a_nap_parks_a_turned_body_then_sleeps_and_waking_starts_from_the_measur
         assert max(steps) < 0.02  # no jump in the head: breathing eases in from where it is
         assert_safe_bodies(robot.ik_bodies[asleep_ticks:], REAL_TICK_STEP)
         assert all(abs(head_yaw(head)) < np.deg2rad(10.0) for head in after)
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+def test_the_mic_is_held_shut_while_the_sleep_and_wake_moves_play_and_opens_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The moves' sounds would be heard as the user: the input is dropped while they play, open while napping."""
+    monkeypatch.setattr(napping, "MIC_TAIL_S", 0.1)
+    monkeypatch.setattr(napping, "_GO_SLEEP_SOUND_S", napping._GO_SLEEP_MOVE_AFTER_SOUND_S)
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    held: list[bool] = []
+    for name in ("goto_sleep", "wake_up"):
+        move = getattr(robot, name)
+        monkeypatch.setattr(robot, name, lambda move=move: held.append(nap.mic_held) or move())
+    try:
+        assert not nap.mic_held
+        nap.nap()
+        assert nap.mic_held  # the tail, for the echo
+        _wait(lambda: not nap.mic_held, timeout=1.0)
+        assert nap.napping  # open while napping: a turn still wakes it
+        nap.wake()
+        assert nap.mic_held
+        _wait(lambda: not nap.mic_held, timeout=1.0)
+        assert held == [True, True]
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+def test_the_mic_stays_shut_until_the_sleep_sound_has_played() -> None:
+    """The sleep sound outlasts its move: the input stays dropped until it ends, then the tail."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    try:
+        nap.nap()
+        left = nap._mic_held_until - time.monotonic()
+        expected = napping._GO_SLEEP_SOUND_S - napping._GO_SLEEP_MOVE_AFTER_SOUND_S + napping.MIC_TAIL_S
+        assert expected - 0.2 < left <= expected
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+def test_a_failed_move_opens_the_mic_again() -> None:
+    """A move that raises still lets the microphone open after its tail."""
+    robot = MagicMock()
+    robot.goto_sleep.side_effect = RuntimeError("busy")
+    manager = MagicMock()
+    manager.head_tracking_enabled = False
+    manager.park_body_at_front.return_value = True
+    nap = NapController(robot, manager)
+    nap.nap()
+    assert not nap._moving
+    assert nap._mic_held_until < time.monotonic() + 3.0
+
+
+def test_speech_heard_while_the_nap_goes_down_does_not_wake_it() -> None:
+    """The nap counts from when the robot is down: speech that began before that is the turn that asked for it."""
+    robot = FakeRobot(0.0)
+    manager = _started(robot)
+    nap = NapController(robot, manager)
+    try:
+        assert not nap.spoken_before_nap(time.monotonic())  # awake: nothing to compare with
+        heard = []
+        goto_sleep = robot.goto_sleep
+
+        def lying_down() -> None:
+            heard.append(time.monotonic())  # speech starting while the robot lies down
+            assert nap.spoken_before_nap(time.monotonic())
+            goto_sleep()
+
+        robot.goto_sleep = lying_down  # type: ignore[method-assign]
+        nap.nap()
+        assert nap.spoken_before_nap(heard[0])
+        assert not nap.spoken_before_nap(time.monotonic() + 0.01)
+        assert not nap.spoken_before_nap(None)
     finally:
         manager.stop(reset_to_neutral=False)
 

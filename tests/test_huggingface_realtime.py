@@ -3044,6 +3044,45 @@ async def test_a_typed_turn_wakes_a_napping_robot_before_it_is_sent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_typed_turn_during_the_wake_still_gets_its_reply() -> None:
+    """A turn typed while the robot gets up (an unmute woke it) waits for the wake, then is sent and answered."""
+    import threading
+
+    from body_rig import FakeRobot
+
+    from reachy_mini_conversation_app.napping import NapController
+
+    robot = FakeRobot(0.0)
+    getting_up = threading.Event()
+    wake_up = robot.wake_up
+
+    def slow_wake_up() -> None:
+        getting_up.set()
+        time.sleep(0.3)
+        wake_up()
+
+    robot.wake_up = slow_wake_up  # type: ignore[method-assign]
+    manager = MagicMock()
+    manager.head_tracking_enabled = False
+    manager.park_body_at_front.return_value = True
+    nap = NapController(robot, manager)
+    nap.nap()
+    handler = _plain_handler()
+    handler.deps.nap = nap
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock()
+    handler._safe_response_create = AsyncMock()  # type: ignore[method-assign]
+
+    nap.wake_in_background("the microphone was unmuted")
+    assert await asyncio.to_thread(getting_up.wait, 2.0)
+    await handler.say("are you awake?")
+
+    assert not nap.napping
+    handler.connection.conversation.item.create.assert_awaited_once()
+    handler._safe_response_create.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
 async def test_no_idle_behavior_while_napping(monkeypatch: Any) -> None:
     """A napping robot makes no idle moves, however long it has been quiet."""
     handler = _plain_handler()

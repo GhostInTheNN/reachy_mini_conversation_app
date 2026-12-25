@@ -1185,6 +1185,11 @@ class LocalStream:
                     captured_at, frame = await asyncio.wait_for(frames.get(), timeout=0.5)
                 except asyncio.TimeoutError:
                     continue
+                nap = self._tool_deps.nap if self._tool_deps is not None else None
+                if nap is not None and nap.mic_held:
+                    # The sleep or wake move's sound plays: the mic would hear it as the user. Dropped, not kept
+                    # for a pre-roll, and the user's own mute is left as it is.
+                    continue
                 if self._mic_muted:
                     self._muted_audio.append((captured_at, frame))
                     while self._muted_audio and self._muted_audio[0][0] < captured_at - MUTED_PREROLL_MAX_S:

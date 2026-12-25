@@ -4,6 +4,10 @@ A nap parks the body at front (the usual safe turn), stops the movement loop, so
 idle moves, gestures or emotions), and runs the SDK's sleep move. Waking runs the SDK's wake-up move, then starts
 the movement loop again from the pose the robot reports, so nothing snaps.
 
+The SDK's sleep and wake moves play a sound the microphone would hear: it could cut the reply just begun, or be
+transcribed as the user and wake the robot. The microphone input is held shut while they play (``mic_held``), apart
+from the user's own mute, and open again for the nap itself, so a turn still wakes the robot.
+
 The robot wakes when the user speaks to it again, when the microphone is unmuted (a wakeword service does this),
 with the ``wake_up`` tool, and before any tool that moves it runs (see ``Tool.wakes_robot``). A moving tool called
 with the request for the nap (while it goes down, or within ``NAP_SETTLE_S``) is skipped instead.
@@ -11,12 +15,34 @@ with the request for the nap (while it goes down, or within ``NAP_SETTLE_S``) is
 
 from __future__ import annotations
 import time
+import wave
 import logging
 import threading
-from typing import Any
+from typing import Any, Iterator
+from contextlib import contextmanager
+
+from reachy_mini.utils.constants import ASSETS_ROOT_PATH
 
 
 logger = logging.getLogger(__name__)
+
+
+def _sound_seconds(name: str, fallback: float) -> float:
+    """Return how long one of the SDK's sounds plays, read from its asset."""
+    try:
+        with wave.open(f"{ASSETS_ROOT_PATH}/{name}", "rb") as sound:
+            return sound.getnframes() / float(sound.getframerate())
+    except Exception:
+        return fallback
+
+
+# The SDK's sleep move starts its sound, then runs a 2 s goto; its wake move ends with its sound and a 0.4 s flick.
+# The sound can outlast the move: the microphone stays shut until it has played, then a short tail for the echo.
+_GO_SLEEP_SOUND_S = _sound_seconds("go_sleep.wav", 3.6)
+_WAKE_UP_SOUND_S = _sound_seconds("wake_up.wav", 0.41)
+_GO_SLEEP_MOVE_AFTER_SOUND_S = 2.0
+_WAKE_UP_MOVE_AFTER_SOUND_S = 0.4
+MIC_TAIL_S = 0.5
 
 # A tool that moves the robot, called while a nap is going down or this soon after, came with the request for the
 # nap (the same reply): it is skipped rather than getting the robot straight back up.
@@ -33,14 +59,31 @@ class NapController:
         self._lock = threading.Lock()
         self._napping = False
         self._closed = False
-        self._nap_began_at: float | None = None
         self._nap_settled_at: float | None = None
+        # The microphone input gate: shut while a move plays, and until its sound has played out.
+        self._moving = False
+        self._mic_held_until = 0.0
         self._follow_face_on_wake = False
 
     @property
     def napping(self) -> bool:
         """Return True from the moment a nap is asked for until the robot is awake again."""
         return self._napping
+
+    @property
+    def mic_held(self) -> bool:
+        """Return True while the sleep or wake move, or its sound, plays: the microphone input is dropped."""
+        return self._moving or time.monotonic() < self._mic_held_until
+
+    @contextmanager
+    def _holding_mic(self, sound_outlasts_move_s: float) -> Iterator[None]:
+        """Hold the microphone shut for a move, and after it until its sound has played, plus a tail."""
+        self._moving = True
+        try:
+            yield
+        finally:
+            self._mic_held_until = time.monotonic() + max(0.0, sound_outlasts_move_s) + MIC_TAIL_S
+            self._moving = False
 
     def lying_down(self) -> bool:
         """Return True while a nap is going down and for ``NAP_SETTLE_S`` after it is down."""
@@ -54,13 +97,15 @@ class NapController:
         self._follow_face_on_wake = False
 
     def spoken_before_nap(self, speech_started_at: float | None) -> bool:
-        """Return True if speech that began at ``speech_started_at`` (``time.monotonic()``) predates this nap.
+        """Return True if speech that began at ``speech_started_at`` (``time.monotonic()``) predates the nap's rest.
 
-        The user turn that asked for the nap can be transcribed after the nap began: it must not wake the robot.
-        Speech of unknown start counts as new.
+        The user turn that asked for the nap, and anything heard while the robot lies down, must not wake it: the
+        nap counts from when it is down. Speech of unknown start counts as new.
         """
-        began = self._nap_began_at
-        return began is not None and speech_started_at is not None and speech_started_at < began
+        if not self._napping or speech_started_at is None:
+            return False
+        settled = self._nap_settled_at
+        return settled is None or speech_started_at < settled
 
     def nap(self) -> dict[str, Any]:
         """Park the body at front, stop the movement loop and run the sleep move; blocks until done."""
@@ -70,7 +115,6 @@ class NapController:
             if self._napping:
                 return {"status": "already napping"}
             self._napping = True
-            self._nap_began_at = time.monotonic()
             self._nap_settled_at = None
             logger.info("Taking a nap")
             manager = self._movement_manager
@@ -96,13 +140,15 @@ class NapController:
                 error = "the body could not be turned back to front, so I stayed up"
             else:
                 try:
-                    self._robot.goto_sleep()
+                    with self._holding_mic(_GO_SLEEP_SOUND_S - _GO_SLEEP_MOVE_AFTER_SOUND_S):
+                        self._robot.goto_sleep()
                 except Exception as e:
                     error = f"the sleep move failed: {type(e).__name__}: {e}"
                     # The head may be partway down: get up at the SDK's pace before the loop takes over, or
                     # breathing would pull it up in a second.
                     try:
-                        self._robot.wake_up()
+                        with self._holding_mic(_WAKE_UP_SOUND_S - _WAKE_UP_MOVE_AFTER_SOUND_S):
+                            self._robot.wake_up()
                     except Exception as wake_error:
                         logger.error("Not napping: %s; the wake-up move failed too: %s", error, wake_error)
                         self._nap_settled_at = time.monotonic()
@@ -124,14 +170,14 @@ class NapController:
                 return {"error": "the app is shutting down"}
             logger.info("Waking up from a nap")
             try:
-                self._robot.wake_up()
+                with self._holding_mic(_WAKE_UP_SOUND_S - _WAKE_UP_MOVE_AFTER_SOUND_S):
+                    self._robot.wake_up()
             except Exception as e:
                 # The robot is still down: starting the loop now would pull it up at breathing speed.
                 logger.error("The wake-up move failed; still napping: %s", e)
                 return {"error": f"could not wake up: {type(e).__name__}: {e}"}
             resumed = self._resume()
             self._napping = False
-            self._nap_began_at = None
             self._nap_settled_at = None
             if resumed is not None:
                 return {"error": f"awake, but {resumed}"}

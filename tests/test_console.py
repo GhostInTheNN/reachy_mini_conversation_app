@@ -1099,6 +1099,73 @@ async def test_record_loop_skips_frames_while_muted() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("muted", [False, True])
+async def test_record_loop_drops_frames_while_a_nap_move_holds_the_mic(muted: bool) -> None:
+    """The sleep or wake sound is neither sent nor kept for a pre-roll; once it ends, the mic is as the user left it."""
+    held, live = np.ones(4, dtype=np.int16), np.full(4, 2, dtype=np.int16)
+
+    class Nap:
+        """Holds the mic for the first two frames the record loop looks at (the reader runs ahead of it)."""
+
+        napping = False
+        checks = 0
+
+        @property
+        def mic_held(self) -> bool:
+            self.checks += 1
+            if self.checks == 3 and muted:
+                stream._stop_event.set()
+            return self.checks <= 2
+
+    nap = Nap()
+    recorded = [live, held, held]
+
+    def sample() -> Any:
+        return recorded.pop() if recorded else None
+
+    robot = _audio_robot(get_input_audio_samplerate=MagicMock(return_value=16000), get_audio_sample=sample)
+    handler = MagicMock()
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), nap=nap)
+    stream = LocalStream(handler, robot, tool_deps=deps)
+    stream._mic_muted = muted
+    handler.receive = AsyncMock(side_effect=lambda _frame: stream._stop_event.set())
+
+    await asyncio.wait_for(stream.record_loop(), timeout=2)
+
+    if muted:
+        handler.receive.assert_not_awaited()
+        assert [frame for _, (_, frame) in stream._muted_audio] == [live]  # only audio after the hold
+    else:
+        handler.receive.assert_awaited_once()
+        rate, frame = handler.receive.await_args.args[0]
+        assert rate == 16000 and frame is live
+    assert stream._mic_muted is muted
+
+
+def test_an_rpc_mute_or_unmute_during_a_nap_move_wins() -> None:
+    """The move's hold is its own gate: a wakeword service's mute or unmute meanwhile is what stays."""
+    from reachy_mini_conversation_app.napping import NapController
+
+    app = FastAPI()
+    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
+    nap = NapController(MagicMock(), MagicMock())
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), nap=nap)
+    stream = LocalStream(MagicMock(), robot, settings_app=app, tool_deps=deps)
+    stream._init_settings_ui_if_needed()
+
+    with nap._holding_mic(0.0):
+        assert nap.mic_held
+        _rpc_call(app, "conversation.mic", {"muted": True})
+    nap._mic_held_until = 0.0  # the tail is over
+    assert not nap.mic_held and stream._mic_muted is True
+
+    with nap._holding_mic(0.0):
+        _rpc_call(app, "conversation.mic", {"muted": False})
+    nap._mic_held_until = 0.0
+    assert not nap.mic_held and stream._mic_muted is False
+
+
+@pytest.mark.asyncio
 async def test_record_loop_skips_missing_frames() -> None:
     """A None frame from the recorder is not forwarded."""
     robot = _audio_robot(get_input_audio_samplerate=MagicMock(return_value=16000), get_audio_sample=MagicMock())
