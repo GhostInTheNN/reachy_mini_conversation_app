@@ -223,6 +223,18 @@ async def test_antennas_hold_then_relax_to_breathing() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("preset", ["up", "down", "curious"])
+async def test_no_antenna_jumps_when_breathing_takes_over(preset: str) -> None:
+    """From the hold back to idle breathing, through its glide and into its sway, every antenna step is small."""
+    rig = Rig(FakeRobot(0.0))
+    await MoveAntennas()(_deps(rig), preset=preset)
+    rig.run(10.0)
+    # From the end of the move's own swing (its speed is checked above) through the hold and the hand-over.
+    log = np.asarray(rig.robot.antenna_log)[int(1.5 / TICK) :]
+    assert np.abs(np.diff(log, axis=0)).max() < np.deg2rad(1.5)
+
+
+@pytest.mark.asyncio
 async def test_raw_antenna_angles_tip_forward_for_positive_and_are_clamped() -> None:
     """left/right degrees: positive tips each antenna forward; past 80° they stop there."""
     rig = Rig(FakeRobot(0.0))

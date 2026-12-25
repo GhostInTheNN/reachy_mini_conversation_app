@@ -188,6 +188,19 @@ def test_breathing_move_interpolates_then_breathes() -> None:
     assert body_yaw_breathe == 0.0
 
 
+def test_breathing_sways_the_antennas_about_where_its_glide_ended() -> None:
+    """No antenna jump as the glide to neutral hands over to the sway: it sways about the neutral antennas."""
+    move = BreathingMove(
+        interpolation_start_pose=create_head_pose(0, 0, 0, 0, 0, 0, degrees=True),
+        interpolation_start_antennas=(0.5, -0.5),
+        interpolation_duration=1.0,
+    )
+    times = np.arange(0.0, 6.0, 1.0 / 60.0)
+    antennas = np.array([move.evaluate(float(t))[1] for t in times])
+    assert np.abs(np.diff(antennas, axis=0)).max() < np.deg2rad(2.0)
+    np.testing.assert_allclose(antennas[times >= 1.0].mean(axis=0), move.neutral_antennas, atol=np.deg2rad(2.0))
+
+
 def test_is_idle_reflects_listening_and_activity() -> None:
     """is_idle is False while listening and True once past the inactivity delay."""
     manager = MovementManager(MagicMock())

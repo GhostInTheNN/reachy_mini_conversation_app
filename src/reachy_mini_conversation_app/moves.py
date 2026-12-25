@@ -321,9 +321,9 @@ class BreathingMove(Move):  # type: ignore
                 create_head_pose(x=0, y=0, z=z_offset, roll=0, pitch=0, yaw=0, degrees=True, mm=False), self.body_yaw
             )
 
-            # Antenna sway (opposite directions)
+            # Antenna sway (opposite directions) about the neutral antennas phase 1 ended at, so nothing jumps
             antenna_sway = self.antenna_sway_amplitude * np.sin(2 * np.pi * self.antenna_frequency * breathing_time)
-            antennas = np.array([antenna_sway, -antenna_sway], dtype=np.float64)
+            antennas = (self.neutral_antennas + np.array([antenna_sway, -antenna_sway])).astype(np.float64)
             body_yaw = self.body_yaw
 
         # Return in official Move interface format: (head_pose, antennas_array, body_yaw)
