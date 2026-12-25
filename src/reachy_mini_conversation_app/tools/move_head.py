@@ -2,9 +2,8 @@ import logging
 from typing import Any, Dict, Tuple, Literal
 
 from reachy_mini.utils import create_head_pose
-from reachy_mini_conversation_app.moves import turn_about_vertical
+from reachy_mini_conversation_app.moves import BodyGotoMove
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
 logger = logging.getLogger(__name__)
@@ -54,26 +53,13 @@ class MoveHead(Tool):
         # Use new movement manager
         try:
             movement_manager = deps.movement_manager
-            # Look relative to where the body faces, and keep it facing there (see the turn_body tool).
-            body_yaw = float(movement_manager.body_home_yaw)
-            target = turn_about_vertical(create_head_pose(*deltas, degrees=True), body_yaw)
-
-            # Get current state for interpolation
-            current_head_pose = deps.reachy_mini.get_current_head_pose()
-            current_head_joints, current_antennas = deps.reachy_mini.get_current_joint_positions()
-
-            # Create goto move
-            goto_move = GotoQueueMove(
-                target_head_pose=target,
-                start_head_pose=current_head_pose,
-                target_antennas=(0, 0),  # Reset antennas to default
-                start_antennas=(
-                    current_antennas[0],
-                    current_antennas[1],
-                ),  # Skip body_yaw
-                target_body_yaw=body_yaw,  # Keep the body turned where it is
-                start_body_yaw=current_head_joints[0],  # body_yaw is first in joint positions
-                duration=deps.motion_duration_s,
+            # Look relative to where the body faces and keep it facing there (see the turn_body tool). The move
+            # starts from the pose the robot holds when it starts, not when it is queued.
+            goto_move = BodyGotoMove(
+                lambda home: home,
+                head_in_body=create_head_pose(*deltas, degrees=True),
+                antennas=(0, 0),  # Reset antennas to default
+                min_duration=deps.motion_duration_s,
             )
 
             movement_manager.queue_move(goto_move)

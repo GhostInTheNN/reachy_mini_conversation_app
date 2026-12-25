@@ -14,6 +14,10 @@ if str(SRC_PATH) not in sys.path:
 # Release tooling under utils/ lives outside the package.
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
+# Shared test helpers (such as body_rig) live next to this file.
+TESTS_PATH = Path(__file__).parent.resolve()
+if str(TESTS_PATH) not in sys.path:
+    sys.path.append(str(TESTS_PATH))
 
 
 # Make tests reproducible by ignoring machine-specific profile/tool env config.

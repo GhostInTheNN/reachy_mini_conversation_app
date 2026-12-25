@@ -9,12 +9,15 @@ import pytest
 from reachy_mini.utils import create_head_pose
 from reachy_mini.utils.interpolation import compose_world_offset
 from reachy_mini_conversation_app.moves import (
-    MAX_BODY_YAW,
     REST_ANTENNAS,
+    SAFE_BODY_YAW,
+    BODY_HOME_LIMIT,
     MOVE_BLEND_SECONDS,
     SETTLE_MAX_SECONDS,
     SETTLE_MIN_SECONDS,
+    BODY_TURN_DEG_PER_S,
     SettleMove,
+    BodyGotoMove,
     BreathingMove,
     MovementManager,
     LoopFrequencyStats,
@@ -389,39 +392,86 @@ def test_listening_settle_keeps_the_body_turned() -> None:
     assert body_yaw == pytest.approx(1.0)
 
 
-def test_a_goto_move_sets_the_body_home_and_breathing_keeps_it() -> None:
-    """A goto turning the body becomes its home: breathing afterwards holds the turn instead of undoing it."""
+def test_a_body_turn_sets_the_body_home_and_breathing_keeps_it() -> None:
+    """A body turn becomes the body's home when it starts: breathing afterwards holds the turn instead of undoing it."""
     robot = MagicMock()
     robot.get_current_joint_positions.return_value = ([1.0, 0, 0, 0, 0, 0, 0], REST_ANTENNAS)
     robot.get_current_head_pose.return_value = _rest_facing(1.0)
     manager = MovementManager(robot)
-    turn = GotoQueueMove(target_head_pose=_rest_facing(1.0), target_body_yaw=1.0, start_body_yaw=0.0, duration=1.0)
-    manager.move_queue.append(turn)
+    assert manager.queue_body_turn(lambda _home: 1.0) == (0.0, 1.0)
+    assert manager.planned_body_home_yaw == pytest.approx(1.0)
+    assert manager.body_home_yaw == 0.0  # not until the turn starts
     start = manager._now()
+    manager._poll_signals(start)
     manager._manage_move_queue(start)
+    turn = manager.state.current_move
+    assert isinstance(turn, BodyGotoMove) and turn.sets_home
     assert manager.body_home_yaw == pytest.approx(1.0)
-    assert manager._get_primary_pose(start + 1.0)[2] == pytest.approx(1.0)
+    assert manager._get_primary_pose(start + turn.duration)[2] == pytest.approx(1.0)
 
-    manager._manage_move_queue(start + 1.1)
+    manager._last_commanded_pose = (_rest_facing(1.0), REST_ANTENNAS, 1.0)
+    manager._manage_move_queue(start + turn.duration + 0.1)
     assert manager.state.current_move is None
-    manager._manage_breathing(start + 5.0)
+    manager._manage_breathing(start + turn.duration + 5.0)
     breathing = manager.move_queue[0]
     assert isinstance(breathing, BreathingMove)
     assert breathing.body_yaw == pytest.approx(1.0)
     assert breathing.evaluate(0.0)[2] == pytest.approx(1.0)
 
 
-def test_clearing_a_goto_mid_turn_leaves_the_body_home_where_it_stopped() -> None:
-    """Stopping a turn halfway makes the body rest where it stopped, rather than finishing the turn later."""
+def test_body_turns_plan_from_the_turns_queued_before_them() -> None:
+    """A second turn queued before the first runs starts from where the first ends; clearing drops the plan."""
     manager = MovementManager(MagicMock())
-    turn = GotoQueueMove(target_head_pose=_rest_facing(1.0), target_body_yaw=1.0, start_body_yaw=0.0, duration=1.0)
-    manager.move_queue.append(turn)
+    manager.queue_body_turn(lambda home: home + 0.5)
+    assert manager.queue_body_turn(lambda home: home + 0.5) == (pytest.approx(0.5), pytest.approx(1.0))
+    assert manager.queue_body_turn(lambda home: home + 1.0) == (pytest.approx(1.0), pytest.approx(BODY_HOME_LIMIT))
+    assert manager.queue_body_turn(lambda home: home + 0.1) == (pytest.approx(BODY_HOME_LIMIT),) * 2  # at the limit
+    manager.clear_move_queue()
+    assert manager.planned_body_home_yaw == 0.0
+
+
+def test_clearing_a_body_turn_midway_leaves_the_body_home_where_it_stopped() -> None:
+    """Stopping a turn halfway makes the body rest where it stopped; clearing other moves leaves home alone."""
+    manager = MovementManager(MagicMock())
+    manager.queue_body_turn(lambda _home: 1.0)
     start = manager._now()
+    manager._poll_signals(start)
     manager._manage_move_queue(start)
-    manager._blend = None
-    manager._get_primary_pose(start + 0.5)
+    manager._last_commanded_pose = (_rest_facing(0.5), REST_ANTENNAS, 0.5)
     manager._handle_command("clear_queue", None, start + 0.5)
     assert manager.body_home_yaw == pytest.approx(0.5)
+
+    look = BodyGotoMove(lambda home: home + 0.4, head_in_body=np.eye(4))
+    manager.move_queue.append(look)
+    manager._manage_move_queue(start + 1.0)
+    assert manager.state.current_move is look
+    manager._last_commanded_pose = (_rest_facing(0.7), REST_ANTENNAS, 0.7)
+    manager._handle_command("clear_queue", None, start + 1.5)
+    assert manager.body_home_yaw == pytest.approx(0.5)
+
+
+def test_body_goto_carries_the_head_round_with_the_body() -> None:
+    """A turn keeps the head's pose relative to the body every tick; a look ends at a pose relative to the body."""
+    tilted = create_head_pose(0, 0, 0, 0, 10, 0, degrees=True)
+    turn = BodyGotoMove(lambda _home: np.deg2rad(90.0), sets_home=True)
+    turn.begin((tilted, REST_ANTENNAS, 0.0), 0.0)
+    assert turn.duration == pytest.approx(90.0 / BODY_TURN_DEG_PER_S)
+    for t in np.linspace(0.0, turn.duration, 7):
+        head, antennas, body_yaw = turn.evaluate(float(t))
+        np.testing.assert_allclose(head, turn_about_vertical(tilted, body_yaw), atol=1e-9)
+        np.testing.assert_allclose(antennas, REST_ANTENNAS)
+    assert turn.evaluate(turn.duration)[2] == pytest.approx(np.deg2rad(90.0))
+
+    look = BodyGotoMove(lambda home: home, head_in_body=create_head_pose(0, 0, 0, 0, 0, 40, degrees=True))
+    look.begin((_rest_facing(np.deg2rad(90.0)), REST_ANTENNAS, np.deg2rad(90.0)), np.deg2rad(90.0))
+    head, _, body_yaw = look.evaluate(look.duration)
+    assert body_yaw == pytest.approx(np.deg2rad(90.0))
+    np.testing.assert_allclose(head, create_head_pose(0, 0, 0, 0, 0, 130, degrees=True), atol=1e-9)
+
+    short, long = BodyGotoMove(lambda _home: 0.3), BodyGotoMove(lambda _home: 1.5)
+    for move in (short, long):
+        move.begin((np.eye(4), REST_ANTENNAS, 0.0), 0.0)
+    assert 1.0 <= short.duration < long.duration
 
 
 def test_recorded_moves_play_facing_the_body_home() -> None:
@@ -438,15 +488,17 @@ def test_recorded_moves_play_facing_the_body_home() -> None:
     np.testing.assert_allclose(head, turn_about_vertical(emotion_head, 1.0), atol=1e-9)
     assert body_yaw == pytest.approx(1.0)
 
-    manager._body_home_yaw = MAX_BODY_YAW
-    recorded.get.return_value = _FakeMove(emotion_head)
+    # An emotion swinging the body past the limit from the home limit is held at the limit.
+    manager._body_home_yaw = BODY_HOME_LIMIT
     fake = _FakeMove(emotion_head)
-    fake.evaluate = lambda t: (emotion_head, np.array([0.0, 0.0]), 0.3)  # type: ignore[method-assign]
+    fake.evaluate = lambda t: (emotion_head, np.array([0.0, 0.0]), 1.0)  # type: ignore[method-assign]
     recorded.get.return_value = fake
     manager.state.current_move = EmotionQueueMove("happy", recorded)
-    assert manager._get_primary_pose(manager._now())[2] == pytest.approx(MAX_BODY_YAW)
+    assert manager._get_primary_pose(manager._now())[2] == pytest.approx(SAFE_BODY_YAW)
 
     # Following a face, the emotion is overlaid on the anchor as authored.
+    recorded.get.return_value = _FakeMove(emotion_head)
+    manager.state.current_move = EmotionQueueMove("happy", recorded)
     manager._body_home_yaw = 1.0
     anchor = create_head_pose(0, 0, 0, 0, 0, 20, degrees=True)
     manager._track_anchor = anchor

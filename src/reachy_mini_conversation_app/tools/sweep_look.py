@@ -1,15 +1,23 @@
 import logging
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
 from reachy_mini.utils import create_head_pose
-from reachy_mini_conversation_app.moves import MAX_BODY_YAW, turn_about_vertical
+from reachy_mini_conversation_app.moves import SAFE_BODY_YAW, BODY_TURN_DEG_PER_S, BodyGotoMove
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
 logger = logging.getLogger(__name__)
+
+MAX_SWEEP_ANGLE = 0.9 * np.pi
+TRANSITION_SECONDS = 3.0
+HOLD_SECONDS = 1.0
+
+
+def sweep_angle(home: float) -> float:
+    """How far the sweep goes either side of the body's home direction: the same both ways, within the limit."""
+    return float(min(MAX_SWEEP_ANGLE, SAFE_BODY_YAW - abs(home)))
 
 
 class SweepLook(Tool):
@@ -31,80 +39,33 @@ class SweepLook(Tool):
         logger.info("Tool call: sweep_look")
         deps.movement_manager.clear_move_queue()
 
-        current_head_pose = deps.reachy_mini.get_current_head_pose()
-        head_joints, antenna_joints = deps.reachy_mini.get_current_joint_positions()
-        current_body_yaw = head_joints[0]
-        current_antennas = (antenna_joints[0], antenna_joints[1])
-        # Sweep around the direction the body faces, within the body's limits.
-        center = float(deps.movement_manager.body_home_yaw)
-        max_angle = 0.9 * np.pi
-        left_yaw = min(center + max_angle, MAX_BODY_YAW)
-        right_yaw = max(center - max_angle, -MAX_BODY_YAW)
-        transition_duration = 3.0
-        hold_duration = 1.0
+        # Each step is planned around the body's home direction when it starts, so the sweep is centred on where
+        # the body faces once the clear has run, and an interrupted sweep leaves that direction unchanged.
+        def left(home: float) -> float:
+            return home + sweep_angle(home)
 
-        left_head_pose = turn_about_vertical(create_head_pose(0, 0, 0, 0, 0, 0, degrees=False), left_yaw)
-        center_head_pose = turn_about_vertical(create_head_pose(0, 0, 0, 0, 0, 0, degrees=False), center)
-        right_head_pose = turn_about_vertical(create_head_pose(0, 0, 0, 0, 0, 0, degrees=False), right_yaw)
-        moves = [
-            GotoQueueMove(
-                target_head_pose=left_head_pose,
-                start_head_pose=current_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=left_yaw,
-                start_body_yaw=current_body_yaw,
-                duration=transition_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=left_head_pose,
-                start_head_pose=left_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=left_yaw,
-                start_body_yaw=left_yaw,
-                duration=hold_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=center_head_pose,
-                start_head_pose=left_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=center,
-                start_body_yaw=left_yaw,
-                duration=transition_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=right_head_pose,
-                start_head_pose=center_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=right_yaw,
-                start_body_yaw=center,
-                duration=transition_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=right_head_pose,
-                start_head_pose=right_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=right_yaw,
-                start_body_yaw=right_yaw,
-                duration=hold_duration,
-            ),
-            GotoQueueMove(
-                target_head_pose=center_head_pose,
-                start_head_pose=right_head_pose,
-                target_antennas=current_antennas,
-                start_antennas=current_antennas,
-                target_body_yaw=center,
-                start_body_yaw=right_yaw,
-                duration=transition_duration,
-            ),
+        def center(home: float) -> float:
+            return home
+
+        def right(home: float) -> float:
+            return home - sweep_angle(home)
+
+        steps: list[tuple[Callable[[float], float], float]] = [
+            (left, TRANSITION_SECONDS),
+            (left, HOLD_SECONDS),
+            (center, TRANSITION_SECONDS),
+            (right, TRANSITION_SECONDS),
+            (right, HOLD_SECONDS),
+            (center, TRANSITION_SECONDS),
         ]
-        for move in moves:
-            deps.movement_manager.queue_move(move)
+        neutral = create_head_pose(0, 0, 0, 0, 0, 0, degrees=False)
+        for body_target, min_duration in steps:
+            deps.movement_manager.queue_move(
+                BodyGotoMove(body_target, head_in_body=neutral, min_duration=min_duration)
+            )
 
-        total_duration = transition_duration * 4 + hold_duration * 2
+        angle_deg = float(np.degrees(sweep_angle(float(deps.movement_manager.planned_body_home_yaw))))
+        transition = max(TRANSITION_SECONDS, angle_deg / BODY_TURN_DEG_PER_S)
+        total_duration = transition * 4 + HOLD_SECONDS * 2
         deps.movement_manager.set_moving_state(total_duration)
         return {"status": f"sweeping look left-right-center, total {total_duration:.1f}s"}

@@ -3,34 +3,29 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from body_rig import Rig, FakeRobot
 
-from reachy_mini.utils import create_head_pose
 from reachy_mini_conversation_app.tools.turn_body import TURN_LIMIT_DEG, TurnBody
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
-def _deps(home_deg: float = 0.0, measured_deg: float | None = None) -> ToolDependencies:
-    """Robot at rest facing ``home_deg``, or measured at ``measured_deg`` while getting there."""
-    measured = np.deg2rad(home_deg if measured_deg is None else measured_deg)
-    reachy_mini = MagicMock()
-    reachy_mini.get_current_head_pose.return_value = create_head_pose(
-        0, 0, 0, 0, 10, float(np.degrees(measured)), degrees=True
-    )
-    reachy_mini.get_current_joint_positions.return_value = ([measured, 0, 0, 0, 0, 0, 0], (0.1, 0.2))
-    movement_manager = MagicMock()
-    movement_manager.body_home_yaw = float(np.deg2rad(home_deg))
-    return ToolDependencies(reachy_mini=reachy_mini, movement_manager=movement_manager)
+def _rig(home_deg: float = 0.0) -> Rig:
+    return Rig(FakeRobot(home_deg))
 
 
-def _queued(deps: ToolDependencies) -> GotoQueueMove:
-    move = deps.movement_manager.queue_move.call_args.args[0]
-    assert isinstance(move, GotoQueueMove)
-    return move
+def _deps(rig: Rig) -> ToolDependencies:
+    return ToolDependencies(reachy_mini=rig.robot, movement_manager=rig.manager)  # type: ignore[arg-type]
 
 
-async def _turn(deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
-    return await TurnBody()(deps, **kwargs)
+async def _turn(rig: Rig, **kwargs: Any) -> dict[str, Any]:
+    return await TurnBody()(_deps(rig), **kwargs)
+
+
+def test_turn_limit_leaves_room_for_the_head() -> None:
+    """The limit plus the head's widest turn from the body stays short of facing straight back."""
+    assert TURN_LIMIT_DEG == 100
+    assert TURN_LIMIT_DEG + 60 < 170
+    assert f"{TURN_LIMIT_DEG}°" in TurnBody.description
 
 
 @pytest.mark.asyncio
@@ -42,80 +37,74 @@ async def _turn(deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
         (0.0, {"direction": "left", "degrees": 90}, 90.0),
         (30.0, {"direction": "left", "degrees": 30}, 60.0),  # relative to where the body faces
         (60.0, {"direction": "right", "degrees": 90}, -30.0),
-        (0.0, {"direction": "around"}, TURN_LIMIT_DEG),  # half a turn, as far as the base allows
-        (90.0, {"direction": "around"}, -90.0),
-        (-120.0, {"direction": "around"}, 60.0),
+        (0.0, {"direction": "around"}, TURN_LIMIT_DEG),  # as far as the base goes, on the side with room
+        (90.0, {"direction": "around"}, -TURN_LIMIT_DEG),
+        (-60.0, {"direction": "around"}, TURN_LIMIT_DEG),
         (90.0, {"direction": "front"}, 0.0),
         (-45.0, {"direction": "center"}, 0.0),
     ],
 )
 async def test_turn_body_targets(home: float, kwargs: dict[str, Any], target: float) -> None:
-    """Left/right/around turn relative to the body's direction; front goes back to front."""
-    deps = _deps(home)
-    result = await _turn(deps, **kwargs)
+    """Left/right/around turn relative to the body's direction; front goes back to front; the body gets there."""
+    rig = _rig(home)
+    result = await _turn(rig, **kwargs)
     assert result["body_yaw_deg"] == round(target)
-    move = _queued(deps)
-    assert move.target_body_yaw == pytest.approx(np.deg2rad(target))
-    assert move.start_body_yaw == pytest.approx(np.deg2rad(home))
-    deps.movement_manager.set_moving_state.assert_called_once_with(move.duration)
+    rig.run(7.0).assert_safe()
+    assert rig.body_deg == pytest.approx(target, abs=0.5)
+    assert np.degrees(rig.manager.body_home_yaw) == pytest.approx(target, abs=1e-6)
 
 
 @pytest.mark.asyncio
 async def test_turn_body_clamps_to_the_limit() -> None:
     """A turn past the limit stops there and says so."""
-    deps = _deps(120.0)
-    result = await _turn(deps, direction="left", degrees=90)
+    rig = _rig(80.0)
+    result = await _turn(rig, direction="left", degrees=90)
     assert result["body_yaw_deg"] == TURN_LIMIT_DEG
-    assert "limit" in result["status"]
-    assert _queued(deps).target_body_yaw == pytest.approx(np.deg2rad(TURN_LIMIT_DEG))
+    assert "stopped at the limit" in result["status"]
 
 
 @pytest.mark.asyncio
 async def test_turn_body_at_the_limit_queues_nothing() -> None:
     """Already at the limit, a further turn that way moves nothing."""
-    deps = _deps(TURN_LIMIT_DEG)
-    result = await _turn(deps, direction="left")
+    rig = _rig(TURN_LIMIT_DEG)
+    result = await _turn(rig, direction="left")
     assert "already" in result["status"] and "limit" in result["status"]
-    deps.movement_manager.queue_move.assert_not_called()
+    assert all(command != "queue_move" for command, _ in list(rig.manager._command_queue.queue))
+    rig.run(1.0).assert_safe()
+    assert rig.body_deg == pytest.approx(TURN_LIMIT_DEG, abs=0.5)
 
 
 @pytest.mark.asyncio
 async def test_turn_body_front_when_already_front_queues_nothing() -> None:
     """Turning to front while facing front is a no-op."""
-    deps = _deps(0.0)
-    result = await _turn(deps, direction="front")
+    rig = _rig(0.0)
+    result = await _turn(rig, direction="front")
     assert result == {"status": "already facing front", "body_yaw_deg": 0}
-    deps.movement_manager.queue_move.assert_not_called()
+    assert rig.manager._command_queue.empty()
 
 
 @pytest.mark.asyncio
-async def test_turn_body_keeps_the_head_pose_relative_to_the_body() -> None:
-    """The head turns with the body: its tilt is kept and its yaw follows the turn."""
-    deps = _deps(0.0)
-    await _turn(deps, direction="left", degrees=90)
-    move = _queued(deps)
-    np.testing.assert_allclose(move.target_head_pose, create_head_pose(0, 0, 0, 0, 10, 90, degrees=True), atol=1e-9)
-    assert move.target_antennas == pytest.approx((0.1, 0.2))
+async def test_turn_body_says_around_cannot_face_behind() -> None:
+    """'around' is honest about stopping short of facing behind."""
+    result = await _turn(_rig(0.0), direction="around")
+    assert "cannot face fully behind" in result["status"]
 
 
-@pytest.mark.asyncio
-async def test_turn_body_duration_grows_with_the_angle() -> None:
-    """Bigger turns take longer, measured from where the body is."""
-    small, large = _deps(0.0), _deps(0.0)
-    await _turn(small, direction="left", degrees=30)
-    await _turn(large, direction="around")
-    assert 1.0 <= _queued(small).duration < _queued(large).duration
+def _mock_deps(start: float = 0.0, end: float = 0.5) -> ToolDependencies:
+    movement_manager = MagicMock()
+    movement_manager.queue_body_turn.return_value = (start, end)
+    return ToolDependencies(reachy_mini=MagicMock(), movement_manager=movement_manager)
 
 
 @pytest.mark.asyncio
 async def test_turn_body_stops_face_following_except_front() -> None:
-    """Turning away stops face following; turning back to front leaves it alone."""
-    deps = _deps(0.0)
-    await _turn(deps, direction="right")
+    """Turning away stops face following; turning back to front leaves it alone (it turns front itself)."""
+    deps = _mock_deps()
+    await TurnBody()(deps, direction="right")
     deps.movement_manager.set_head_tracking.assert_called_once_with(False)
 
-    deps = _deps(45.0)
-    await _turn(deps, direction="front")
+    deps = _mock_deps(0.5, 0.0)
+    await TurnBody()(deps, direction="front")
     deps.movement_manager.set_head_tracking.assert_not_called()
 
 
@@ -132,16 +121,16 @@ async def test_turn_body_stops_face_following_except_front() -> None:
 )
 async def test_turn_body_rejects_bad_arguments(kwargs: dict[str, Any], error: str) -> None:
     """Bad arguments are reported without moving the robot."""
-    deps = _deps()
-    result = await _turn(deps, **kwargs)
+    deps = _mock_deps()
+    result = await TurnBody()(deps, **kwargs)
     assert error in result["error"]
-    deps.movement_manager.queue_move.assert_not_called()
+    deps.movement_manager.queue_body_turn.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_turn_body_reports_robot_failure() -> None:
-    """A robot read failure is returned as an error, not raised into the loop."""
-    deps = _deps()
-    deps.reachy_mini.get_current_head_pose.side_effect = RuntimeError("boom")
-    result = await _turn(deps, direction="left")
+async def test_turn_body_reports_failure() -> None:
+    """A failure is returned as an error, not raised into the loop."""
+    deps = _mock_deps()
+    deps.movement_manager.queue_body_turn.side_effect = RuntimeError("boom")
+    result = await TurnBody()(deps, direction="left")
     assert "RuntimeError" in result["error"]

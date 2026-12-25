@@ -285,6 +285,12 @@ def run(
             except Exception as e:
                 logger.debug("Error disabling wobbling before sleep: %s", e)
 
+            # The sleep move takes the body to front quickly: turn a turned body back first, at the usual speed.
+            try:
+                movement_manager.turn_body_to_front()
+            except Exception as e:
+                logger.warning("Could not turn the body back to front before sleeping: %s", e)
+
             movement_manager.stop(reset_to_neutral=False)
 
             try:
@@ -381,7 +387,13 @@ def run(
         # Stop the motion writes without changing the robot's posture. If
         # the shutdown came from the voice go_to_sleep tool the robot is
         # already in the sleep pose; on a plain stop it stays awake and
-        # the daemon returns it to neutral once the process exits.
+        # the daemon returns it to neutral once the process exits. That
+        # return is quick, so a turned body is turned back to front first,
+        # at the usual speed (a no-op once go_to_sleep has stopped the loop).
+        try:
+            movement_manager.turn_body_to_front()
+        except Exception as e:
+            logger.warning("Could not turn the body back to front before stopping: %s", e)
         movement_manager.stop(reset_to_neutral=False)
         try:
             robot.disable_wobbling()

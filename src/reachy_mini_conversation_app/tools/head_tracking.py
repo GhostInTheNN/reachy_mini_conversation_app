@@ -13,7 +13,8 @@ class HeadTracking(Tool):
     name = "head_tracking"
     description = (
         "Enable or disable following the user's face with the head. "
-        "Use when asked to follow, keep looking at, or stop following the user."
+        "Use when asked to follow, keep looking at, or stop following the user. "
+        "If your body is turned, it turns back to front first, then starts following."
     )
     needs_response = False
     parameters_schema = {

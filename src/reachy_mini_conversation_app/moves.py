@@ -16,16 +16,22 @@ Threading model
 
 Units and frames
 - Antennas and `body_yaw` are in radians.
-- Head poses are in the world frame. The body has a home direction (`body_home_yaw`), set by the last
-  `GotoQueueMove` to start (front, 0.0, at startup). Breathing and the listening settle rest facing it,
-  and recorded emotions, gestures and dances play turned toward it, so a body turn stays until a goto
-  move turns the body again.
+- Head poses are in the world frame. The body has a home direction (`body_home_yaw`), within
+  `BODY_HOME_LIMIT` of front: what the body faces when the app starts, then the end of the last
+  body turn (`queue_body_turn`). Breathing and the listening settle rest facing it, recorded
+  emotions, gestures and dances play turned toward it, and `BodyGotoMove`s are planned relative to
+  it, so a body turn stays until another turn.
 
 Safety
 - Listening freezes antennas, then blends them back on unfreeze.
 - While listening, a pose left behind by a cut-off move glides slowly back to rest (`SettleMove`).
 - Interpolations and blends are used to avoid jumps at all times.
 - `set_target` errors are rate-limited in logs.
+- Every command passes one final guard (`guard_full_body_command`): the body stays within
+  `SAFE_BODY_YAW` and turns no faster than `MAX_BODY_YAW_SPEED`, and the head stays within
+  `MAX_RELATIVE_HEAD_YAW` of the body and `MAX_WORLD_HEAD_YAW` of front. Past 65° from the body the
+  SDK's kinematics move the body themselves, and past 180° the head's yaw wraps round, which made
+  them swing the body the other way.
 """
 
 from __future__ import annotations
@@ -33,7 +39,7 @@ import time
 import logging
 import threading
 from queue import Empty, Queue
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Tuple, Callable
 from collections import deque
 from dataclasses import dataclass
 
@@ -44,7 +50,7 @@ from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.move import Move
 from reachy_mini.utils.interpolation import compose_world_offset, linear_pose_interpolation
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove, DanceQueueMove, EmotionQueueMove
+from reachy_mini_conversation_app.dance_emotion_moves import DanceQueueMove, EmotionQueueMove
 
 
 logger = logging.getLogger(__name__)
@@ -56,9 +62,21 @@ CONTROL_LOOP_FREQUENCY_HZ = 60.0  # Hz - Target frequency for the movement contr
 FullBodyPose = Tuple[NDArray[np.float32], Tuple[float, float], float]  # (head_pose_4x4, antennas, body_yaw)
 
 REST_ANTENNAS = (-0.1745, 0.1745)  # ~10° offset to reduce shaking
-# The body's mechanical limit either way from the front, as the SDK's kinematics enforce it.
-MAX_BODY_YAW = float(np.deg2rad(160.0))
-# Breathing brings the body back to its home direction no faster than this.
+# Limits every command keeps to (see `guard_full_body_command`). The SDK's kinematics allow the body 160° either
+# way and the head 65° from the body, moving the body to keep it there; these leave a margin inside both.
+SAFE_BODY_YAW = float(np.deg2rad(155.0))
+MAX_RELATIVE_HEAD_YAW = float(np.deg2rad(60.0))
+MAX_WORLD_HEAD_YAW = float(np.deg2rad(170.0))
+MAX_BODY_YAW_SPEED = float(np.deg2rad(90.0))  # radians per second
+_MAX_GUARD_STEP_SECONDS = 0.05  # a stalled loop resumes at this step, not with a jump
+# The body's home direction stays this close to front, so that with the head turned as far as it goes from the
+# body (60°) the head stays within 160° of front, short of where its yaw wraps round.
+BODY_HOME_LIMIT = float(np.deg2rad(100.0))
+# Average speed of planned body motions; their minimum-jerk profile peaks at 1.875 times it, 75°/s.
+BODY_TURN_DEG_PER_S = 40.0
+# The body counts as facing front within this.
+BODY_FRONT_TOLERANCE = float(np.deg2rad(5.0))
+# Breathing brings the body back to its home direction at this constant speed.
 BREATHING_BODY_DEG_PER_S = 60.0
 # While the robot listens, a held pose returns to rest at these average speeds: slow, so the motors stay quiet
 # near the microphones. The minimum-jerk profile peaks at about twice the average.
@@ -81,6 +99,37 @@ def turn_about_vertical(pose: NDArray[Any], yaw: float) -> NDArray[Any]:
     rotation = np.eye(4)
     rotation[:2, :2] = ((c, -s), (s, c))
     return np.asarray(rotation @ np.asarray(pose, dtype=np.float64), dtype=np.float64)
+
+
+def head_yaw(pose: NDArray[Any]) -> float:
+    """Return the yaw of a world-frame head pose in radians, in (-pi, pi]."""
+    return float(np.arctan2(pose[1, 0], pose[0, 0]))
+
+
+def _wrap_angle(angle: float) -> float:
+    """Wrap an angle to [-pi, pi)."""
+    return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
+
+
+def guard_full_body_command(
+    head: NDArray[Any], body_yaw: float, previous_body_yaw: float, dt: float
+) -> tuple[NDArray[Any], float]:
+    """Return ``head`` and ``body_yaw`` made safe to command, ``dt`` seconds after commanding ``previous_body_yaw``.
+
+    The body is kept within ``SAFE_BODY_YAW`` and moves at most ``MAX_BODY_YAW_SPEED``. The head's yaw is taken
+    relative to that body, the short way round, and reduced to within ``MAX_RELATIVE_HEAD_YAW`` of the body and
+    ``MAX_WORLD_HEAD_YAW`` of front; its pitch, roll and position are kept. The kinematics then leave the body
+    where it is told.
+    """
+    body = float(np.clip(body_yaw, -SAFE_BODY_YAW, SAFE_BODY_YAW))
+    max_step = MAX_BODY_YAW_SPEED * float(np.clip(dt, 0.0, _MAX_GUARD_STEP_SECONDS))
+    body = previous_body_yaw + float(np.clip(body - previous_body_yaw, -max_step, max_step))
+    relative = _wrap_angle(head_yaw(head) - body)
+    safe_relative = float(np.clip(relative, -MAX_RELATIVE_HEAD_YAW, MAX_RELATIVE_HEAD_YAW))
+    safe_relative = float(np.clip(safe_relative, -MAX_WORLD_HEAD_YAW - body, MAX_WORLD_HEAD_YAW - body))
+    if abs(safe_relative - relative) > 1e-12:
+        head = turn_about_vertical(head, safe_relative - relative)
+    return head, body
 
 
 class BreathingMove(Move):  # type: ignore
@@ -112,8 +161,11 @@ class BreathingMove(Move):  # type: ignore
             self.body_yaw if interpolation_start_body_yaw is None else float(interpolation_start_body_yaw)
         )
 
-        # Neutral positions for breathing base, facing where the body faces
-        self.neutral_head_pose = turn_about_vertical(create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), self.body_yaw)
+        # The start pose relative to the body, so the head is carried round with the body as it moves
+        self._start_head_in_body = turn_about_vertical(interpolation_start_pose, -self.interpolation_start_body_yaw)
+
+        # Neutral positions for breathing base, relative to the body
+        self.neutral_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
         self.neutral_antennas = np.array([-0.1745, 0.1745])  # ~10° offset to reduce shaking
 
         # Breathing parameters
@@ -133,11 +185,12 @@ class BreathingMove(Move):  # type: ignore
             # Phase 1: Interpolate to neutral base position
             interpolation_t = t / self.interpolation_duration
 
-            # Interpolate head pose
-            head_pose = linear_pose_interpolation(
-                self.interpolation_start_pose,
-                self.neutral_head_pose,
-                interpolation_t,
+            body_yaw = (1 - interpolation_t) * self.interpolation_start_body_yaw + interpolation_t * self.body_yaw
+
+            # Interpolate head pose relative to the body
+            head_pose = turn_about_vertical(
+                linear_pose_interpolation(self._start_head_in_body, self.neutral_head_pose, interpolation_t),
+                body_yaw,
             )
 
             # Interpolate antennas
@@ -145,7 +198,6 @@ class BreathingMove(Move):  # type: ignore
                 1 - interpolation_t
             ) * self.interpolation_start_antennas + interpolation_t * self.neutral_antennas
             antennas = antennas_interp.astype(np.float64)
-            body_yaw = (1 - interpolation_t) * self.interpolation_start_body_yaw + interpolation_t * self.body_yaw
 
         else:
             # Phase 2: Breathing patterns from neutral base
@@ -186,9 +238,9 @@ def blend_full_body_pose(start: FullBodyPose, target: FullBodyPose, progress: fl
 def _settle_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
     """Return how long a slow glide from ``pose`` back to rest takes, or 0.0 when it is already there.
 
-    Rest faces ``home_body_yaw``: the head is measured relative to the body turned that way.
+    Rest has the head neutral relative to the body and the body facing ``home_body_yaw``.
     """
-    head = turn_about_vertical(pose[0], -home_body_yaw)
+    head = turn_about_vertical(pose[0], -pose[2])
     antennas = pose[1]
     body_yaw = pose[2] - home_body_yaw
     head_degrees = float(np.degrees(np.arccos(np.clip((np.trace(head[:3, :3]) - 1.0) / 2.0, -1.0, 1.0))))
@@ -203,7 +255,8 @@ def _settle_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
         antenna_degrees / SETTLE_ANTENNA_DEG_PER_S,
         body_degrees / SETTLE_BODY_DEG_PER_S,
     )
-    return float(np.clip(seconds, SETTLE_MIN_SECONDS, SETTLE_MAX_SECONDS))
+    seconds = float(np.clip(seconds, SETTLE_MIN_SECONDS, SETTLE_MAX_SECONDS))
+    return max(seconds, body_degrees / BODY_TURN_DEG_PER_S)
 
 
 class SettleMove(Move):  # type: ignore
@@ -215,7 +268,8 @@ class SettleMove(Move):  # type: ignore
         self._start_antennas = np.asarray(start[1], dtype=np.float64)
         self._start_body_yaw = float(start[2])
         self._home_body_yaw = float(home_body_yaw)
-        self._rest_head = turn_about_vertical(create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), self._home_body_yaw)
+        self._start_head_in_body = turn_about_vertical(self._start_head, -self._start_body_yaw)
+        self._rest_head = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
         self._duration = _settle_seconds(start, self._home_body_yaw)
 
     @property
@@ -226,9 +280,84 @@ class SettleMove(Move):  # type: ignore
     def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Evaluate the glide at time t."""
         eased = _minimum_jerk(t / self._duration) if self._duration > 0 else 1.0
-        head = linear_pose_interpolation(self._start_head, self._rest_head, eased)
+        body_yaw = (1.0 - eased) * self._start_body_yaw + eased * self._home_body_yaw
+        head = turn_about_vertical(
+            linear_pose_interpolation(self._start_head_in_body, self._rest_head, eased), body_yaw
+        )
         antennas = (1.0 - eased) * self._start_antennas + eased * np.asarray(REST_ANTENNAS)
-        return head, antennas, (1.0 - eased) * self._start_body_yaw + eased * self._home_body_yaw
+        return head, antennas, body_yaw
+
+
+class BodyGotoMove(Move):  # type: ignore
+    """A goto planned relative to the body, resolved when it starts, from the pose last commanded.
+
+    ``body_target`` maps the body's home direction when the move starts to the body yaw to end at. The head ends
+    at ``head_in_body``, a pose relative to the body, or keeps its pose relative to the body when None. Each tick
+    the head is carried round with the body, so it never takes the short way round across the back while the body
+    goes the other way. A body turn (``sets_home``) makes where it ends the body's new home direction.
+    """
+
+    def __init__(
+        self,
+        body_target: Callable[[float], float],
+        *,
+        head_in_body: NDArray[Any] | None = None,
+        antennas: Tuple[float, float] | None = None,
+        min_duration: float = 1.0,
+        sets_home: bool = False,
+    ) -> None:
+        """Plan the move; ``begin`` resolves it when it starts."""
+        self.body_target = body_target
+        self.head_in_body = None if head_in_body is None else np.asarray(head_in_body, dtype=np.float64)
+        self.target_antennas = antennas
+        self.min_duration = float(min_duration)
+        self.sets_home = sets_home
+        self._duration = self.min_duration
+        self._start_body_yaw: float | None = None
+        self._target_body_yaw = 0.0
+        self._start_head_in_body = np.eye(4)
+        self._end_head_in_body = np.eye(4)
+        self._start_antennas = np.zeros(2)
+        self._end_antennas = np.zeros(2)
+
+    def begin(self, start: FullBodyPose, home_body_yaw: float) -> None:
+        """Resolve the move from the pose last commanded and the body's home direction, as it starts."""
+        start_body_yaw = float(start[2])
+        target = float(np.clip(self.body_target(home_body_yaw), -SAFE_BODY_YAW, SAFE_BODY_YAW))
+        self._start_body_yaw = start_body_yaw
+        self._target_body_yaw = target
+        self._start_head_in_body = turn_about_vertical(start[0], -start_body_yaw)
+        self._end_head_in_body = self._start_head_in_body if self.head_in_body is None else self.head_in_body
+        self._start_antennas = np.asarray(start[1], dtype=np.float64)
+        self._end_antennas = (
+            self._start_antennas
+            if self.target_antennas is None
+            else np.asarray(self.target_antennas, dtype=np.float64)
+        )
+        turn_degrees = abs(float(np.degrees(target - start_body_yaw)))
+        self._duration = max(self.min_duration, turn_degrees / BODY_TURN_DEG_PER_S)
+
+    @property
+    def target_body_yaw(self) -> float:
+        """Body yaw the move ends at, once it has begun."""
+        return self._target_body_yaw
+
+    @property
+    def duration(self) -> float:
+        """Length of the move in seconds; final once it has begun."""
+        return self._duration
+
+    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+        """Evaluate the move at time t."""
+        if self._start_body_yaw is None:
+            raise RuntimeError("BodyGotoMove evaluated before it began")
+        eased = _minimum_jerk(t / self._duration) if self._duration > 0 else 1.0
+        body_yaw = self._start_body_yaw + (self._target_body_yaw - self._start_body_yaw) * eased
+        head = turn_about_vertical(
+            linear_pose_interpolation(self._start_head_in_body, self._end_head_in_body, eased), body_yaw
+        )
+        antennas = (1.0 - eased) * self._start_antennas + eased * self._end_antennas
+        return head, antennas, body_yaw
 
 
 def clone_full_body_pose(pose: FullBodyPose) -> FullBodyPose:
@@ -316,6 +445,14 @@ class MovementManager:
         self._blend: tuple[Move, FullBodyPose] | None = None
         # Direction the body rests facing; recorded moves play turned by it (see the module docstring).
         self._body_home_yaw = 0.0
+        # Where the body will face once the turns queued so far have run, or None for its home direction.
+        self._plan_lock = threading.Lock()
+        self._planned_body_home_yaw: float | None = None
+        # The final guard's state: the body yaw last commanded, and when.
+        self._guard_body_yaw = 0.0
+        self._guard_time: float | None = None
+        # Face following waits for a turn back to front to finish.
+        self._tracking_deferred = False
 
         # Configuration
         self.idle_inactivity_delay = 0.3  # seconds
@@ -350,11 +487,68 @@ class MovementManager:
 
     @property
     def body_home_yaw(self) -> float:
-        """Direction the body rests facing, in radians (0.0 is front, positive is left).
-
-        Set by the last ``GotoQueueMove`` to start, so tools can turn the head or body relative to it.
-        """
+        """Direction the body rests facing, in radians (0.0 is front, positive is left)."""
         return self._body_home_yaw
+
+    @property
+    def planned_body_home_yaw(self) -> float:
+        """Direction the body will rest facing once the body turns queued so far have run, in radians."""
+        with self._plan_lock:
+            planned = self._planned_body_home_yaw
+        return self._body_home_yaw if planned is None else planned
+
+    def queue_body_turn(self, target_for: Callable[[float], float]) -> tuple[float, float]:
+        """Queue a body turn to ``target_for(home)``, kept within ``BODY_HOME_LIMIT``; return (from, to) in radians.
+
+        ``home`` is where the body will face once the turns already queued have run, so turns queued one after
+        another add up. The move resolves the target again from the actual home when it starts, which differs only
+        if the queue was cleared meanwhile. Nothing is queued when the body would turn less than a degree.
+        Thread-safe.
+        """
+
+        def target(home: float) -> float:
+            return float(np.clip(target_for(home), -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
+
+        with self._plan_lock:
+            start = self._body_home_yaw if self._planned_body_home_yaw is None else self._planned_body_home_yaw
+            end = target(start)
+            if abs(end - start) < np.deg2rad(1.0):
+                return start, start
+            self._planned_body_home_yaw = end
+            self.queue_move(BodyGotoMove(target, sets_home=True))
+        return start, end
+
+    def turn_body_to_front(self, timeout: float | None = None) -> bool:
+        """Turn the body back to front at the usual speed and wait for it; return True once it faces front.
+
+        Anything else queued is dropped. Returns at once when the body already faces front or the control loop is
+        not running. Use it before handing the robot to a move the loop does not drive, such as the sleep pose.
+        """
+        if self._thread is None or not self._thread.is_alive():
+            return False
+        with self._status_lock:
+            body_yaw = float(self._last_commanded_pose[2])
+        if abs(body_yaw) <= np.deg2rad(1.0) and abs(self.planned_body_home_yaw) <= np.deg2rad(1.0):
+            return True
+        self.clear_move_queue()
+        # Let the clear run first: a turn it cuts off moves the home direction this turn starts from.
+        cleared = threading.Event()
+        self._command_queue.put(("sync", cleared))
+        if not cleared.wait(timeout=1.0):
+            logger.warning("The control loop did not answer; not turning the body to front")
+            return False
+        self.queue_body_turn(lambda _home: 0.0)
+        if timeout is None:
+            timeout = abs(float(np.degrees(body_yaw))) / BODY_TURN_DEG_PER_S + 3.0
+        deadline = self._now() + timeout
+        while self._now() < deadline:
+            with self._status_lock:
+                body_yaw = float(self._last_commanded_pose[2])
+            if abs(body_yaw) <= np.deg2rad(1.0) and abs(self._body_home_yaw) <= np.deg2rad(1.0):
+                return True
+            time.sleep(0.05)
+        logger.warning("The body did not reach front within %.1f s", timeout)
+        return False
 
     def queue_move(self, move: Move) -> None:
         """Queue a primary move to run after the currently executing one.
@@ -377,7 +571,9 @@ class MovementManager:
 
         Thread-safe: executed by the worker thread via the command queue.
         """
-        self._command_queue.put(("clear_queue", None))
+        with self._plan_lock:
+            self._planned_body_home_yaw = None
+            self._command_queue.put(("clear_queue", None))
 
     def set_moving_state(self, duration: float) -> None:
         """Mark the robot as actively moving for the provided duration.
@@ -471,9 +667,10 @@ class MovementManager:
                 self.state.update_activity()
             self._gesture = None
         elif command == "clear_queue":
-            if isinstance(self.state.current_move, GotoQueueMove) and self.state.last_primary_pose is not None:
-                # A goto cut off mid-turn leaves the body facing where it stopped.
-                self._body_home_yaw = float(np.clip(self.state.last_primary_pose[2], -MAX_BODY_YAW, MAX_BODY_YAW))
+            move = self.state.current_move
+            if isinstance(move, BodyGotoMove) and move.sets_home:
+                # A body turn cut off midway leaves the body facing where it stopped; other moves leave home alone.
+                self._body_home_yaw = float(np.clip(self._last_commanded_pose[2], -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
             self.move_queue.clear()
             self.state.current_move = None
             self.state.move_start_time = None
@@ -486,6 +683,9 @@ class MovementManager:
                 logger.warning("Invalid moving state duration: %s", payload)
                 return
             self.state.update_activity()
+        elif command == "sync":
+            if isinstance(payload, threading.Event):
+                payload.set()
         elif command == "mark_activity":
             self.state.update_activity()
         elif command == "set_listening":
@@ -509,19 +709,15 @@ class MovementManager:
             self.state.update_activity()
         elif command == "set_head_tracking":
             enabled = bool(payload)
-            if self._head_tracking == enabled:
+            if enabled and not self._head_tracking and self._body_turned_or_turning():
+                # Following a face moves the head toward the face and the kinematics drag the body after it:
+                # turn the body back to front first, then start following.
+                if abs(self.planned_body_home_yaw) > BODY_FRONT_TOLERANCE:
+                    self.queue_body_turn(lambda _home: 0.0)
+                self._tracking_deferred = True
                 return
-            self._head_tracking = enabled
-            self._track_anchor = None
-            # set_speaking is gated off while disabled, so its state would go stale across a toggle.
-            self._is_speaking = False
-            try:
-                if enabled:
-                    self.current_robot.start_head_tracking(weight=1.0)
-                else:
-                    self.current_robot.stop_head_tracking()
-            except Exception as e:
-                logger.warning("Head-tracking toggle failed: %s", e)
+            self._tracking_deferred = False
+            self._set_head_tracking_now(enabled)
         elif command == "set_speaking":
             if not self._head_tracking:
                 return
@@ -541,6 +737,47 @@ class MovementManager:
                 logger.warning("Head-tracking speaking handoff failed: %s", e)
         else:
             logger.warning("Unknown command received by MovementManager: %s", command)
+
+    def _set_head_tracking_now(self, enabled: bool) -> None:
+        """Start or stop daemon face following."""
+        if self._head_tracking == enabled:
+            return
+        self._head_tracking = enabled
+        self._track_anchor = None
+        # set_speaking is gated off while disabled, so its state would go stale across a toggle.
+        self._is_speaking = False
+        try:
+            if enabled:
+                self.current_robot.start_head_tracking(weight=1.0)
+            else:
+                self.current_robot.stop_head_tracking()
+        except Exception as e:
+            logger.warning("Head-tracking toggle failed: %s", e)
+
+    def _body_turn_pending(self) -> bool:
+        """Return True while a body turn runs or waits in the queue."""
+        return any(
+            isinstance(move, BodyGotoMove) and move.sets_home for move in (self.state.current_move, *self.move_queue)
+        )
+
+    def _body_turned_or_turning(self) -> bool:
+        """Return True unless the body faces front with no body turn running or queued."""
+        return (
+            abs(self._body_home_yaw) > BODY_FRONT_TOLERANCE
+            or abs(self.planned_body_home_yaw) > BODY_FRONT_TOLERANCE
+            or self._body_turn_pending()
+        )
+
+    def _manage_deferred_tracking(self) -> None:
+        """Start face following that waited for the body to face front, once it does."""
+        if not self._tracking_deferred or self._body_turn_pending():
+            return
+        if abs(self._body_home_yaw) > BODY_FRONT_TOLERANCE:
+            # The turn back to front was cleared: queue it again.
+            self.queue_body_turn(lambda _home: 0.0)
+            return
+        self._tracking_deferred = False
+        self._set_head_tracking_now(True)
 
     def _publish_shared_state(self) -> None:
         """Expose idle-related state for external threads."""
@@ -565,9 +802,12 @@ class MovementManager:
                 move = self.move_queue.popleft()
                 self.state.current_move = move
                 self.state.move_start_time = current_time
-                if isinstance(move, GotoQueueMove):
-                    self._body_home_yaw = float(np.clip(move.target_body_yaw, -MAX_BODY_YAW, MAX_BODY_YAW))
-                if isinstance(move, (BreathingMove, SettleMove)) or self.state.last_primary_pose is None:
+                if isinstance(move, BodyGotoMove):
+                    # Planned from what the robot was last told, so it needs no blend in.
+                    move.begin(clone_full_body_pose(self._last_commanded_pose), self._body_home_yaw)
+                    if move.sets_home:
+                        self._body_home_yaw = float(np.clip(move.target_body_yaw, -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
+                if isinstance(move, (BreathingMove, SettleMove, BodyGotoMove)) or self.state.last_primary_pose is None:
                     self._blend = None
                 else:
                     self._blend = (move, clone_full_body_pose(self.state.last_primary_pose))
@@ -595,9 +835,7 @@ class MovementManager:
                     self.state.update_activity()
 
                     home = self._body_home_yaw
-                    start_body_yaw = (
-                        self.state.last_primary_pose[2] if self.state.last_primary_pose is not None else home
-                    )
+                    start_body_yaw = float(self._last_commanded_pose[2])
                     breathing_move = BreathingMove(
                         interpolation_start_pose=current_head_pose,
                         interpolation_start_antennas=current_antennas,
@@ -641,7 +879,7 @@ class MovementManager:
             if self._plays_toward_home(self.state.current_move):
                 # Recorded moves are authored facing front: play them facing where the body rests.
                 head_copy = turn_about_vertical(head_copy, self._body_home_yaw)
-                body_yaw = float(np.clip(body_yaw + self._body_home_yaw, -MAX_BODY_YAW, MAX_BODY_YAW))
+                body_yaw = float(np.clip(body_yaw + self._body_home_yaw, -SAFE_BODY_YAW, SAFE_BODY_YAW))
             primary_full_body_pose = (
                 head_copy,
                 antennas_tuple,
@@ -696,6 +934,7 @@ class MovementManager:
 
     def _update_primary_motion(self, current_time: float) -> None:
         """Advance queue state and idle behaviours for this tick."""
+        self._manage_deferred_tracking()
         self._manage_move_queue(current_time)
         self._manage_breathing(current_time)
         self._manage_listening_settle(current_time)
@@ -741,7 +980,10 @@ class MovementManager:
     def _issue_control_command(
         self, head: NDArray[np.float32], antennas: Tuple[float, float], body_yaw: float
     ) -> None:
-        """Send the pose to the robot with throttled error logging."""
+        """Send the pose to the robot, through the final safety guard, with throttled error logging."""
+        now = self._now()
+        dt = self.target_period if self._guard_time is None else now - self._guard_time
+        head, body_yaw = guard_full_body_command(head, body_yaw, self._guard_body_yaw, dt)
         try:
             self.current_robot.set_target(head=head, antennas=antennas, body_yaw=body_yaw)
         except Exception as e:
@@ -756,6 +998,8 @@ class MovementManager:
             else:
                 self._set_target_err_suppressed += 1
         else:
+            self._guard_body_yaw = body_yaw
+            self._guard_time = now
             with self._status_lock:
                 self._last_commanded_pose = clone_full_body_pose((head, antennas, body_yaw))
 
@@ -818,10 +1062,41 @@ class MovementManager:
         if self._thread is not None and self._thread.is_alive():
             logger.warning("Move worker already running; start() ignored")
             return
+        self._seed_from_robot()
         self._stop_event.clear()
         self._thread = threading.Thread(target=self.working_loop, daemon=True)
         self._thread.start()
         logger.debug("Move worker started")
+
+    def _seed_from_robot(self) -> None:
+        """Start from the pose the robot holds, so a body left turned is not snapped to front on the first tick.
+
+        The body's home direction is where it faces, within ``BODY_HOME_LIMIT``; past that, breathing brings
+        it back inside at the usual speed.
+        """
+        try:
+            head = np.asarray(self.current_robot.get_current_head_pose(), dtype=np.float64)
+            head_joints, antenna_joints = self.current_robot.get_current_joint_positions()
+            body_yaw = float(head_joints[0])
+            antennas = (float(antenna_joints[0]), float(antenna_joints[1]))
+        except Exception as e:
+            logger.warning("Could not read the robot's pose at start; assuming it faces front: %s", e)
+            return
+        if head.shape != (4, 4) or not np.all(np.isfinite(head)) or not np.isfinite(body_yaw):
+            logger.warning("The robot reported an unusable pose at start; assuming it faces front")
+            return
+        pose: FullBodyPose = (head, antennas, body_yaw)
+        self.state.last_primary_pose = clone_full_body_pose(pose)
+        with self._status_lock:
+            self._last_commanded_pose = clone_full_body_pose(pose)
+        self._listening_antennas = antennas
+        self._guard_body_yaw = body_yaw
+        self._guard_time = None
+        self._body_home_yaw = float(np.clip(body_yaw, -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
+        with self._plan_lock:
+            self._planned_body_home_yaw = None
+        if abs(body_yaw) > BODY_FRONT_TOLERANCE:
+            logger.info("The body starts turned %.0f° from front", float(np.degrees(body_yaw)))
 
     def stop(self, reset_to_neutral: bool = True) -> None:
         """Request the worker thread to stop and wait for it to exit.
@@ -861,12 +1136,14 @@ class MovementManager:
             neutral_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
             neutral_antennas = [-0.1745, 0.1745]  # ~10° offset to reduce shaking
             neutral_body_yaw = 0.0
+            # A turned body comes back at the usual speed for body turns.
+            body_degrees = abs(float(np.degrees(self._last_commanded_pose[2])))
 
             # Use goto_target directly on the robot
             self.current_robot.goto_target(
                 head=neutral_head_pose,
                 antennas=neutral_antennas,
-                duration=2.0,
+                duration=max(2.0, body_degrees / BODY_TURN_DEG_PER_S),
                 body_yaw=neutral_body_yaw,
             )
 
@@ -910,6 +1187,23 @@ class MovementManager:
             },
         }
 
+    def _tick(self, now: float) -> None:
+        """Run one control step: everything the loop does each tick up to the single set_target call."""
+        # 1) Poll external commands
+        self._poll_signals(now)
+
+        # 2) Manage the primary move queue (start new move, end finished move, breathing)
+        self._update_primary_motion(now)
+
+        # 3) Build the primary full-body pose for this tick
+        head, antennas, body_yaw = self._get_primary_pose(now)
+
+        # 4) Apply listening antenna freeze or blend-back
+        antennas_cmd = self._calculate_blended_antennas(antennas)
+
+        # 5) Single set_target call - the only control point
+        self._issue_control_command(head, antennas_cmd, body_yaw)
+
     def working_loop(self) -> None:
         """Run the primary-move control loop with a single set_target() call per tick."""
         logger.debug("Starting enhanced movement control loop (100Hz)")
@@ -927,20 +1221,8 @@ class MovementManager:
                 freq_stats = self._update_frequency_stats(loop_start, prev_loop_start, freq_stats)
             prev_loop_start = loop_start
 
-            # 1) Poll external commands
-            self._poll_signals(loop_start)
-
-            # 2) Manage the primary move queue (start new move, end finished move, breathing)
-            self._update_primary_motion(loop_start)
-
-            # 3) Build the primary full-body pose for this tick
-            head, antennas, body_yaw = self._get_primary_pose(loop_start)
-
-            # 4) Apply listening antenna freeze or blend-back
-            antennas_cmd = self._calculate_blended_antennas(antennas)
-
-            # 5) Single set_target call - the only control point
-            self._issue_control_command(head, antennas_cmd, body_yaw)
+            # 1-5) Poll commands, advance moves, build the pose and send it
+            self._tick(loop_start)
 
             # 6) Adaptive sleep to align to next tick, then publish shared state
             sleep_time, freq_stats = self._schedule_next_tick(loop_start, freq_stats)

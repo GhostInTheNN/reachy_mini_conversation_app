@@ -3,29 +3,38 @@ from typing import Any, Dict
 
 import numpy as np
 
-from reachy_mini_conversation_app.moves import turn_about_vertical
+from reachy_mini_conversation_app.moves import BODY_HOME_LIMIT, BODY_TURN_DEG_PER_S
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
 logger = logging.getLogger(__name__)
 
-# Turns stop this far from front either way: a little inside the body's 160° mechanical limit.
-TURN_LIMIT_DEG = 150.0
+# The body turns at most this far from front either way (BODY_HOME_LIMIT in moves.py): with the head turned as far
+# as it goes from the body, the head then stays clear of facing straight back.
+TURN_LIMIT_DEG = round(float(np.degrees(BODY_HOME_LIMIT)))
 DEFAULT_TURN_DEG = 45.0
 MAX_TURN_DEG = 180.0
-TURN_DEG_PER_S = 60.0
 MIN_TURN_SECONDS = 1.0
-# Closer than this to the target counts as already there.
-ALREADY_THERE_DEG = 1.0
 
 
 def _describe(yaw_deg: float) -> str:
     """Say which way the body faces, for the model."""
-    if abs(yaw_deg) < ALREADY_THERE_DEG:
+    if abs(yaw_deg) < 1.0:
         return "facing front"
     side = "left" if yaw_deg > 0 else "right"
     return f"facing {abs(yaw_deg):.0f}° to the {side} of front"
+
+
+def _wanted_deg(direction: str, degrees: float, home_deg: float) -> float:
+    """Where a turn aims, in degrees from front, before the limit."""
+    if direction == "left":
+        return home_deg + degrees
+    if direction == "right":
+        return home_deg - degrees
+    if direction == "around":
+        # The body cannot face behind: turn as far as it goes on the side with the most room.
+        return -float(TURN_LIMIT_DEG) if home_deg > 0 else float(TURN_LIMIT_DEG)
+    return 0.0
 
 
 class TurnBody(Tool):
@@ -35,12 +44,12 @@ class TurnBody(Tool):
     description = (
         "Rotate your whole body on your base. Turns are relative to where your body faces now: "
         "'left'/'right' turn by `degrees` (default 45; use 90 to face something at your side), so two "
-        "'left' turns add up. 'around' turns you to face behind you (as far as the base allows, 150° from "
-        "front). 'front' turns you back to your normal forward-facing position: use it for 'turn back', "
-        "'face forward' or 'face me again'. The body can face at most 150° left or right of front; a turn "
-        "past that stops at the limit. Your head turns with your body and keeps its pose, and the body "
-        "stays turned (looking around with move_head keeps it) until you turn again. Turning left, right "
-        "or around stops following the user's face."
+        f"'left' turns add up. Your body can face at most {TURN_LIMIT_DEG}° left or right of front; a turn "
+        "past that stops at the limit. You cannot face fully behind you: 'around' turns you as far as you can "
+        f"go, to {TURN_LIMIT_DEG}° on the side with the most room. 'front' turns you back to your normal "
+        "forward-facing position: use it for 'turn back', 'face forward' or 'face me again'. Your head turns "
+        "with your body and keeps its pose, and the body stays turned (looking around with move_head keeps "
+        "it) until you turn again. Turning left, right or around stops following the user's face."
     )
     needs_response = False
     parameters_schema = {
@@ -85,53 +94,29 @@ class TurnBody(Tool):
 
         try:
             movement_manager = deps.movement_manager
-            home_deg = float(np.degrees(float(movement_manager.body_home_yaw)))
-            if direction == "left":
-                wanted_deg = home_deg + degrees
-            elif direction == "right":
-                wanted_deg = home_deg - degrees
-            elif direction == "around":
-                # Half a turn, the way that has room: from the left half, back round through front to the right.
-                wanted_deg = home_deg - 180.0 if home_deg > 0 else home_deg + 180.0
-            else:
-                wanted_deg = 0.0
-            target_deg = float(np.clip(wanted_deg, -TURN_LIMIT_DEG, TURN_LIMIT_DEG))
-            clipped = abs(wanted_deg - target_deg) >= ALREADY_THERE_DEG
-
             if direction != "front":
                 movement_manager.set_head_tracking(False)
 
-            if abs(target_deg - home_deg) < ALREADY_THERE_DEG:
-                note = " (at the limit; cannot turn further that way)" if clipped else ""
-                return {"status": f"already {_describe(target_deg)}{note}", "body_yaw_deg": round(target_deg)}
+            def target_for(home: float) -> float:
+                return float(np.deg2rad(_wanted_deg(direction, degrees, float(np.degrees(home)))))
 
-            current_head_pose = deps.reachy_mini.get_current_head_pose()
-            head_joints, antenna_joints = deps.reachy_mini.get_current_joint_positions()
-            current_body_yaw = float(head_joints[0])  # body_yaw is first in the head joints
-            current_antennas = (float(antenna_joints[0]), float(antenna_joints[1]))
-            target_body_yaw = float(np.deg2rad(target_deg))
+            # Planned from where the turns already queued leave the body; the turn resolves it again as it starts.
+            start, end = movement_manager.queue_body_turn(target_for)
+            start_deg, end_deg = float(np.degrees(start)), float(np.degrees(end))
+            stopped_at_limit = abs(_wanted_deg(direction, degrees, start_deg) - end_deg) >= 1.0
 
-            turn_deg = abs(target_deg - float(np.degrees(current_body_yaw)))
-            duration = max(MIN_TURN_SECONDS, deps.motion_duration_s, turn_deg / TURN_DEG_PER_S)
-            movement_manager.queue_move(
-                GotoQueueMove(
-                    # The head turns with the body and keeps its pose relative to it.
-                    target_head_pose=turn_about_vertical(current_head_pose, target_body_yaw - current_body_yaw),
-                    start_head_pose=current_head_pose,
-                    target_antennas=current_antennas,
-                    start_antennas=current_antennas,
-                    target_body_yaw=target_body_yaw,
-                    start_body_yaw=current_body_yaw,
-                    duration=duration,
-                )
-            )
-            movement_manager.set_moving_state(duration)
+            if abs(end_deg - start_deg) < 1.0:
+                note = " (at the limit; cannot turn further that way)" if stopped_at_limit else ""
+                return {"status": f"already {_describe(end_deg)}{note}", "body_yaw_deg": round(end_deg)}
 
-            note = " (stopped at the limit)" if clipped else ""
-            return {
-                "status": f"turning {direction}, now {_describe(target_deg)}{note}",
-                "body_yaw_deg": round(target_deg),
-            }
+            if direction == "around":
+                note = " (as far round as the base goes; it cannot face fully behind)"
+            elif stopped_at_limit:
+                note = " (stopped at the limit)"
+            else:
+                note = ""
+            movement_manager.set_moving_state(max(MIN_TURN_SECONDS, abs(end_deg - start_deg) / BODY_TURN_DEG_PER_S))
+            return {"status": f"turning {direction}, then {_describe(end_deg)}{note}", "body_yaw_deg": round(end_deg)}
 
         except Exception as e:
             logger.error("turn_body failed")
