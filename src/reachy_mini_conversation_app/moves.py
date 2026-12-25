@@ -1268,9 +1268,10 @@ class MovementManager:
         if self._track_anchor is not None:
             head_pose, antennas, body_yaw = primary_full_body_pose
             move = self.state.current_move
-            if move is None or isinstance(move, BreathingMove):
+            if move is None or isinstance(move, (BreathingMove, AntennaMove)):
                 # Idle breathing gives way too: the head stays on the user, so following resumes from there
-                # instead of the daemon re-aiming fast and dragging the body after the head.
+                # instead of the daemon re-aiming fast and dragging the body after the head. An antenna move
+                # holds the head where it was when it began, which following has carried on from since.
                 head_pose = self._track_anchor.copy()
             elif isinstance(move, EmotionQueueMove):
                 # The anchor already faces the user: overlay the emotion as authored, not turned toward home.

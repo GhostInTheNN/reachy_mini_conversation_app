@@ -229,6 +229,27 @@ async def test_antennas_keep_face_following(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.asyncio
+async def test_speaking_during_an_antenna_move_holds_the_head_on_the_followed_face(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Speech starting mid-move pauses following where the head looks now, not where it was when the move began."""
+    monkeypatch.setattr(moves.config, "FACE_FOLLOWING_ENABLED", True)
+    rig = Rig(FakeRobot(0.0))
+    rig.robot.face_deg = 0.0
+    rig.robot.face_target_deg = 35.0
+    rig.manager.set_head_tracking(True)
+    rig.run(0.5)
+    await MoveAntennas()(_deps(rig), preset="up")
+    trace = rig.run(1.5)  # following carries the head on toward the face
+    start = len(rig.robot.heads)
+    rig.manager.set_speaking(True)
+    rig.robot.wobble = True
+    trace = rig.run(4.0, trace)
+    trace.assert_safe()
+    assert _rotation_speeds_deg(rig.robot.heads[start - 1 :]).max() < 120.0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bad", [{}, {"preset": "sideways"}, {"left": "up"}, {"right": float("inf")}])
 async def test_antennas_reject_bad_arguments(bad: dict[str, Any]) -> None:
     """Nothing is queued for a bad or missing argument."""
