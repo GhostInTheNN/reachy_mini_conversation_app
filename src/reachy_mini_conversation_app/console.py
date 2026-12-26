@@ -171,6 +171,11 @@ class LocalStream:
         # (a wakeword service unmutes after the wakeword, by when the request has begun).
         self._muted_audio: deque[tuple[float, AudioFrame]] = deque()
         self._preroll_from: float | None = None
+        # Nap gate. Once an /rpc client (a wakeword service) mutes or unmutes the mic, it decides when the user
+        # talks to the robot: a resting robot then hears nothing until a fresh unmute, one sent after the nap
+        # settled and not while the sleep or wake sound held the mic (that sound can set off the wakeword).
+        self._mic_controlled_by_rpc = False
+        self._fresh_unmute_at: float | None = None
         self._audio_warming_up = False
         self._backend_connection_state = "not_started"
         self._backend_error: str | None = None
@@ -764,6 +769,9 @@ class LocalStream:
                 # asking, and getting up now would hold the mic over the request. The user's finished turn
                 # wakes it instead.
                 self._mic_muted = muted
+                self._mic_controlled_by_rpc = True
+                if not muted:
+                    self._note_unmute()
                 if "preroll_ms" in params:
                     reply["preroll_ms"] = sent_ms  # its presence tells the caller this is supported
                 logger.info(
@@ -1156,6 +1164,58 @@ class LocalStream:
         for output in retained_outputs:
             queue.put_nowait(output)
 
+    def _note_unmute(self) -> None:
+        """Count an /rpc unmute towards opening the nap gate, unless the sleep or wake sound holds the mic."""
+        nap = self._tool_deps.nap if self._tool_deps is not None else None
+        if nap is not None and nap.mic_held:
+            # The robot's own sound may have set off the wakeword: this unmute does not open the nap gate,
+            # even if the mic is still open once the sound ends.
+            logger.info("Unmute during the nap's sleep or wake sound: the nap gate stays shut")
+            return
+        was_shut = self.nap_gate
+        self._fresh_unmute_at = time.monotonic()
+        if was_shut:
+            logger.info("Fresh unmute during a nap: the nap gate opens, and the request wakes the robot")
+
+    @property
+    def nap_gate(self) -> bool:
+        """Return True while the microphone input is shut for a resting robot until a fresh /rpc unmute.
+
+        Only once an /rpc client controls the mic (a wakeword service): room talk during a still-open
+        wakeword turn or open-mic window must not wake the robot. Without one (the laptop), any speech wakes it.
+        Kept apart from the user's mute and the nap move's hold; a nap that ends, or the app shutting down,
+        opens it.
+        """
+        if not self._mic_controlled_by_rpc:
+            return False
+        nap = self._tool_deps.nap if self._tool_deps is not None else None
+        settled = nap.rested_since if nap is not None else None
+        if settled is None:
+            return False
+        return self._fresh_unmute_at is None or self._fresh_unmute_at < settled
+
+    async def _route_mic_frame(self, captured_at: float, frame: AudioFrame) -> None:
+        """Send one microphone frame to the handler, or keep or drop it while muted or gated."""
+        nap = self._tool_deps.nap if self._tool_deps is not None else None
+        if nap is not None and nap.mic_held:
+            # The sleep or wake move's sound plays: the mic would hear it as the user. Dropped, not kept
+            # for a pre-roll, and the user's own mute is left as it is.
+            return
+        if self._mic_muted or self.nap_gate:
+            # Gated by the nap like a mute: kept briefly, so a fresh unmute's pre-roll still has it.
+            self._muted_audio.append((captured_at, frame))
+            while self._muted_audio and self._muted_audio[0][0] < captured_at - MUTED_PREROLL_MAX_S:
+                self._muted_audio.popleft()
+            return
+        since, self._preroll_from = self._preroll_from, None
+        if since is not None:
+            for buffered_at, buffered in self._muted_audio:
+                if buffered_at >= since:
+                    await self.handler.receive(buffered)
+        self._muted_audio.clear()
+        await self.handler.receive(frame)
+        self._emit_level("user", frame[1])
+
     async def record_loop(self) -> None:
         """Read mic frames from the recorder and forward them to the handler."""
         input_sample_rate = self._robot.media.get_input_audio_samplerate()
@@ -1183,24 +1243,7 @@ class LocalStream:
                     captured_at, frame = await asyncio.wait_for(frames.get(), timeout=0.5)
                 except asyncio.TimeoutError:
                     continue
-                nap = self._tool_deps.nap if self._tool_deps is not None else None
-                if nap is not None and nap.mic_held:
-                    # The sleep or wake move's sound plays: the mic would hear it as the user. Dropped, not kept
-                    # for a pre-roll, and the user's own mute is left as it is.
-                    continue
-                if self._mic_muted:
-                    self._muted_audio.append((captured_at, frame))
-                    while self._muted_audio and self._muted_audio[0][0] < captured_at - MUTED_PREROLL_MAX_S:
-                        self._muted_audio.popleft()
-                    continue
-                since, self._preroll_from = self._preroll_from, None
-                if since is not None:
-                    for buffered_at, buffered in self._muted_audio:
-                        if buffered_at >= since:
-                            await self.handler.receive(buffered)
-                self._muted_audio.clear()
-                await self.handler.receive(frame)
-                self._emit_level("user", frame[1])
+                await self._route_mic_frame(captured_at, frame)
         finally:
             stop_reading.set()
             await asyncio.to_thread(reader.join)

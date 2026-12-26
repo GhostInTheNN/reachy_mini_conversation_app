@@ -11,7 +11,8 @@ transcribed as the user and wake the robot. The microphone input is held shut wh
 from the user's own mute, and open again for the nap itself, so a turn still wakes the robot.
 
 The robot wakes when the user has spoken to it again (once the turn is transcribed, so the microphone hold of
-the wake never drops the request), with the ``wake_up`` tool, and before any tool that moves it runs (see ``Tool.wakes_robot``). A moving tool called
+the wake never drops the request; with a wakeword service running the mic, only after its fresh unmute: see
+``LocalStream.nap_gate``), with the ``wake_up`` tool, and before any tool that moves it runs (see ``Tool.wakes_robot``). A moving tool called
 with the request for the nap (while it goes down, or within ``NAP_SETTLE_S``) is skipped instead.
 """
 
@@ -89,6 +90,16 @@ class NapController:
     def resting(self) -> bool:
         """Return True while the robot is down in its sleep pose (napping, and not up with its loop stopped)."""
         return self._napping and not self._up_but_stopped
+
+    @property
+    def rested_since(self) -> float | None:
+        """Return when the robot came to rest in its sleep pose (``time.monotonic()``), or None unless it rests now.
+
+        None too once the app is shutting down (``close``).
+        """
+        if self._closed or not self.resting:
+            return None
+        return self._nap_settled_at
 
     @property
     def mic_held(self) -> bool:

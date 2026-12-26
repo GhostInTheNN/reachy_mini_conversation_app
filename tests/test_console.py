@@ -1109,6 +1109,7 @@ async def test_record_loop_drops_frames_while_a_nap_move_holds_the_mic(muted: bo
         """Holds the mic for the first two frames the record loop looks at (the reader runs ahead of it)."""
 
         napping = False
+        rested_since = None
         checks = 0
 
         @property
@@ -1164,6 +1165,140 @@ def test_an_rpc_mute_or_unmute_during_a_nap_move_wins() -> None:
         _rpc_call(app, "conversation.mic", {"muted": False})
     nap._mic_held_until = 0.0
     assert not nap.mic_held and stream._mic_muted is False
+
+
+class _RestingNap:
+    """A nap at rest since ``rested_since``; ``mic_held`` while its sound plays."""
+
+    def __init__(self) -> None:
+        self.napping = True
+        self.mic_held = False
+        self.rested_since: float | None = None
+
+    def settle(self) -> None:
+        self.rested_since = time.monotonic()
+        time.sleep(0.002)  # what follows is after the settle on any clock resolution
+
+    def wake(self) -> None:
+        self.napping = False
+        self.rested_since = None
+
+
+def _gated_stream(rpc_client: bool = True) -> tuple[LocalStream, FastAPI, _RestingNap]:
+    """Return a stream with a resting nap stub, its handler's receive recorded, and its /rpc app."""
+    app = FastAPI()
+    nap = _RestingNap()
+    handler = MagicMock()
+    handler.receive = AsyncMock()
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), nap=nap)
+    stream = LocalStream(handler, _audio_robot(), settings_app=app, tool_deps=deps)
+    stream._init_settings_ui_if_needed()
+    stream._emit_level = MagicMock()  # type: ignore[method-assign]  # no /rpc listener on this loop
+    if rpc_client:
+        # A wakeword turn: unmuted on the wakeword, before the nap was asked for.
+        _rpc_call(app, "conversation.mic", {"muted": True})
+        _rpc_call(app, "conversation.mic", {"muted": False})
+    return stream, app, nap
+
+
+async def _speak(stream: LocalStream, value: int = 1) -> np.ndarray:
+    frame = np.full(4, value, dtype=np.int16)
+    await stream._route_mic_frame(time.monotonic(), (16000, frame))
+    return frame
+
+
+@pytest.mark.asyncio
+async def test_room_talk_during_a_nap_is_not_sent_while_a_wakeword_service_runs_the_mic() -> None:
+    """The wakeword turn (or open-mic window) left open when the nap settled is gated: nothing reaches the server."""
+    stream, _app, nap = _gated_stream()
+    await _speak(stream)
+    assert stream.handler.receive.await_count == 1  # going down: still the open turn
+
+    nap.settle()
+    assert stream.nap_gate
+    for _ in range(3):
+        await _speak(stream)  # "Yes, it is." to someone else
+
+    assert stream.handler.receive.await_count == 1
+    assert stream._mic_muted is False  # the user's (the service's) mute is left as it is
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_unmute_after_the_nap_settled_sends_its_preroll_and_the_request() -> None:
+    """The wakeword's unmute opens the gate: its pre-roll and the speech after it form the waking turn."""
+    stream, app, nap = _gated_stream()
+    nap.settle()
+    _rpc_call(app, "conversation.mic", {"muted": True})  # the open-mic window timed out
+    before = await _speak(stream, 1)  # the wakeword, heard while muted
+    assert stream.nap_gate
+
+    reply = _rpc_call(app, "conversation.mic", {"muted": False, "preroll_ms": 500})
+    request = await _speak(stream, 2)
+
+    assert reply["result"]["muted"] is False and not stream.nap_gate
+    sent = [call.args[0][1] for call in stream.handler.receive.await_args_list]
+    assert [frame.tolist() for frame in sent] == [before.tolist(), request.tolist()]
+
+
+@pytest.mark.asyncio
+async def test_an_unmute_while_the_nap_sound_holds_the_mic_does_not_open_the_gate() -> None:
+    """The sleep sound set off the wakeword: that unmute, still open once the sound ends, does not count."""
+    stream, app, nap = _gated_stream()
+    _rpc_call(app, "conversation.mic", {"muted": True})
+    nap.settle()
+    nap.mic_held = True  # the sleep sound's tail
+    _rpc_call(app, "conversation.mic", {"muted": False, "preroll_ms": 500})
+    nap.mic_held = False
+
+    await _speak(stream)
+
+    assert stream.nap_gate and stream._mic_muted is False
+    stream.handler.receive.assert_not_awaited()
+
+    _rpc_call(app, "conversation.mic", {"muted": True})  # "no speech after wakeword"
+    _rpc_call(app, "conversation.mic", {"muted": False})  # the real wakeword
+    assert not stream.nap_gate
+
+
+@pytest.mark.asyncio
+async def test_without_an_rpc_mic_client_any_speech_still_reaches_a_resting_robot() -> None:
+    """The laptop: nobody runs the mic over /rpc, so no gate, and the user's turn wakes the robot as before."""
+    stream, _app, nap = _gated_stream(rpc_client=False)
+    nap.settle()
+
+    await _speak(stream)
+
+    assert not stream.nap_gate
+    stream.handler.receive.assert_awaited_once()
+
+
+def test_the_nap_gate_opens_when_the_nap_ends_or_the_app_shuts_down() -> None:
+    """A wake (typed turn, wake_up, a moving tool) or the app stopping clears it; the next nap shuts it again."""
+    from body_rig import FakeRobot
+
+    from reachy_mini_conversation_app.moves import MovementManager
+    from reachy_mini_conversation_app.napping import NapController
+
+    app = FastAPI()
+    robot = FakeRobot(0.0)
+    manager = MovementManager(robot)  # type: ignore[arg-type]
+    manager.start()
+    nap = NapController(robot, manager)  # type: ignore[arg-type]
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=manager, nap=nap)
+    stream = LocalStream(MagicMock(), _audio_robot(), settings_app=app, tool_deps=deps)
+    stream._init_settings_ui_if_needed()
+    _rpc_call(app, "conversation.mic", {"muted": False})
+    try:
+        nap.nap()
+        assert stream.nap_gate
+        nap.wake()
+        assert not stream.nap_gate
+        nap.nap()
+        assert stream.nap_gate
+        nap.close()
+        assert not stream.nap_gate
+    finally:
+        manager.stop(reset_to_neutral=False)
 
 
 @pytest.mark.asyncio
