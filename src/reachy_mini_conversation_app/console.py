@@ -757,7 +757,9 @@ class LocalStream:
                 if muted:
                     self._preroll_from = None
                 elif (
-                    self._mic_muted
+                    # Muted, or unmuted but shut by the nap gate (a wakeword during a still-open turn): the audio
+                    # was kept, not sent. Read before this unmute opens the gate. Otherwise all of it went out.
+                    (self._mic_muted or self.nap_gate)
                     and isinstance(preroll_ms, (int, float))
                     and not isinstance(preroll_ms, bool)
                     and preroll_ms > 0

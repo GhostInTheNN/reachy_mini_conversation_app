@@ -1241,6 +1241,38 @@ async def test_a_fresh_unmute_after_the_nap_settled_sends_its_preroll_and_the_re
 
 
 @pytest.mark.asyncio
+async def test_a_wakeword_during_a_gated_open_turn_sends_its_preroll_and_opens_the_gate() -> None:
+    """Unmuted but gated: the service's repeated unmute reaches back to the wakeword; older room talk stays out."""
+    stream, app, nap = _gated_stream()
+    nap.settle()
+    await _speak(stream, 1)  # room talk, gated
+    time.sleep(0.3)
+    wakeword = await _speak(stream, 2)
+    assert stream.nap_gate
+
+    reply = _rpc_call(app, "conversation.mic", {"muted": False, "preroll_ms": 150})
+    request = await _speak(stream, 3)
+
+    assert reply["result"]["preroll_ms"] == 150 and not stream.nap_gate
+    sent = [call.args[0][1].tolist() for call in stream.handler.receive.await_args_list]
+    assert sent == [wakeword.tolist(), request.tolist()]
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_unmute_while_open_and_ungated_sends_nothing_twice() -> None:
+    """Everything was already sent: a pre-roll there would send it again."""
+    stream, app, _nap = _gated_stream()  # unmuted, and no nap at rest: no gate
+    first = await _speak(stream, 1)
+
+    reply = _rpc_call(app, "conversation.mic", {"muted": False, "preroll_ms": 500})
+    second = await _speak(stream, 2)
+
+    assert reply["result"]["preroll_ms"] == 0
+    sent = [call.args[0][1].tolist() for call in stream.handler.receive.await_args_list]
+    assert sent == [first.tolist(), second.tolist()]
+
+
+@pytest.mark.asyncio
 async def test_an_unmute_while_the_nap_sound_holds_the_mic_does_not_open_the_gate() -> None:
     """The sleep sound set off the wakeword: that unmute, still open once the sound ends, does not count."""
     stream, app, nap = _gated_stream()
