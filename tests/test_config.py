@@ -156,3 +156,38 @@ def test_idle_knobs_default_and_follow_environment(monkeypatch: pytest.MonkeyPat
     assert cfg.IDLE_BOREDOM_STEP_MINUTES == 0.0  # boredom off
     assert cfg.IDLE_BOREDOM_MOVES == ("sad1", "boredom2")
     assert (cfg.IDLE_YAWN_MOVE, cfg.IDLE_YAWN_VOLUME, cfg.IDLE_AUTO_NAP) == ("", 1.0, False)
+
+
+@pytest.mark.parametrize(
+    ("name", "raw_value", "expected"),
+    [
+        ("IDLE_FIDGET_MIN_S", "0.5", 3.0),
+        ("IDLE_FIDGET_MIN_S", "3", 3.0),
+        ("IDLE_TWITCH_MIN_S", "1", 3.0),
+        ("IDLE_HOME_AFTER_S", "0", 5.0),
+        ("IDLE_HOME_AFTER_S", "5", 5.0),
+        ("IDLE_BOREDOM_STEP_MINUTES", "0.1", 0.5),
+        ("IDLE_BOREDOM_STEP_MINUTES", "0", 0.0),
+        ("IDLE_BOREDOM_STEP_MINUTES", "1", 1.0),
+    ],
+)
+def test_idle_intervals_have_floors(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, name: str, raw_value: str, expected: float
+) -> None:
+    """Too short an interval is raised to its floor, with a warning; boredom 0 stays off; robot tests still fit."""
+    monkeypatch.setenv(name, raw_value)
+    with caplog.at_level("WARNING"):
+        config.refresh_runtime_config_from_env()
+    assert getattr(config.config, name) == expected
+    raised = float(raw_value) != expected
+    assert any("floor" in record.getMessage() for record in caplog.records) == raised
+
+
+def test_idle_floors_allow_quick_robot_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fidgets every 3-8 s and a one-minute boredom step are kept as set."""
+    monkeypatch.setenv("IDLE_FIDGET_MIN_S", "3")
+    monkeypatch.setenv("IDLE_FIDGET_MAX_S", "8")
+    monkeypatch.setenv("IDLE_BOREDOM_STEP_MINUTES", "1")
+    config.refresh_runtime_config_from_env()
+    assert (config.config.IDLE_FIDGET_MIN_S, config.config.IDLE_FIDGET_MAX_S) == (3.0, 8.0)
+    assert config.config.IDLE_BOREDOM_STEP_MINUTES == 1.0

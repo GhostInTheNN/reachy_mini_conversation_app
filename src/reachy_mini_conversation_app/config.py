@@ -222,6 +222,22 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
     return value
 
 
+# Floors for the idle routine's intervals: short enough to try the routine out on the robot (a fidget every few
+# seconds, a boredom stage a minute), long enough that a typo cannot run the motors flat out for hours.
+IDLE_MIN_INTERVAL_S = 3.0
+IDLE_MIN_HOME_AFTER_S = 5.0
+IDLE_MIN_BOREDOM_STEP_MINUTES = 0.5
+
+
+def _env_at_least(name: str, default: float, floor: float, off: float | None = None) -> float:
+    """Parse a number like ``_env_float``, raised to ``floor`` with a warning unless it is ``off``."""
+    value = _env_float(name, default)
+    if value < floor and value != off:
+        logger.warning("%s=%s is below the floor of %s, using %s", name, value, floor, floor)
+        return floor
+    return value
+
+
 def _env_names(name: str, default: str) -> tuple[str, ...]:
     """Parse a comma-separated list of names from the environment; blank entries are dropped."""
     raw = os.getenv(name)
@@ -436,12 +452,14 @@ class Config:
     FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
     # Idle behaviour (see IDLE_MODES and idle_routine.py); read at startup.
     IDLE_MODE = _env_idle_mode()
-    IDLE_FIDGET_MIN_S = _env_float("IDLE_FIDGET_MIN_S", 30.0)
+    IDLE_FIDGET_MIN_S = _env_at_least("IDLE_FIDGET_MIN_S", 30.0, IDLE_MIN_INTERVAL_S)
     IDLE_FIDGET_MAX_S = _env_float("IDLE_FIDGET_MAX_S", 180.0)
-    IDLE_TWITCH_MIN_S = _env_float("IDLE_TWITCH_MIN_S", 12.0)
+    IDLE_TWITCH_MIN_S = _env_at_least("IDLE_TWITCH_MIN_S", 12.0, IDLE_MIN_INTERVAL_S)
     IDLE_TWITCH_MAX_S = _env_float("IDLE_TWITCH_MAX_S", 45.0)
-    IDLE_HOME_AFTER_S = _env_float("IDLE_HOME_AFTER_S", 60.0)
-    IDLE_BOREDOM_STEP_MINUTES = _env_float("IDLE_BOREDOM_STEP_MINUTES", 20.0)
+    IDLE_HOME_AFTER_S = _env_at_least("IDLE_HOME_AFTER_S", 60.0, IDLE_MIN_HOME_AFTER_S)
+    IDLE_BOREDOM_STEP_MINUTES = _env_at_least(
+        "IDLE_BOREDOM_STEP_MINUTES", 20.0, IDLE_MIN_BOREDOM_STEP_MINUTES, off=0.0
+    )
     IDLE_BOREDOM_MOVES = _env_names("IDLE_BOREDOM_MOVES", "boredom1,boredom2,boredom1")
     IDLE_YAWN_MOVE = os.getenv("IDLE_YAWN_MOVE", "tired1").strip()
     IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.3))
@@ -571,12 +589,14 @@ def refresh_runtime_config_from_env() -> None:
     config.GESTURES_LEVEL = _env_gestures_level()
     config.FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
     config.IDLE_MODE = _env_idle_mode()
-    config.IDLE_FIDGET_MIN_S = _env_float("IDLE_FIDGET_MIN_S", 30.0)
+    config.IDLE_FIDGET_MIN_S = _env_at_least("IDLE_FIDGET_MIN_S", 30.0, IDLE_MIN_INTERVAL_S)
     config.IDLE_FIDGET_MAX_S = _env_float("IDLE_FIDGET_MAX_S", 180.0)
-    config.IDLE_TWITCH_MIN_S = _env_float("IDLE_TWITCH_MIN_S", 12.0)
+    config.IDLE_TWITCH_MIN_S = _env_at_least("IDLE_TWITCH_MIN_S", 12.0, IDLE_MIN_INTERVAL_S)
     config.IDLE_TWITCH_MAX_S = _env_float("IDLE_TWITCH_MAX_S", 45.0)
-    config.IDLE_HOME_AFTER_S = _env_float("IDLE_HOME_AFTER_S", 60.0)
-    config.IDLE_BOREDOM_STEP_MINUTES = _env_float("IDLE_BOREDOM_STEP_MINUTES", 20.0)
+    config.IDLE_HOME_AFTER_S = _env_at_least("IDLE_HOME_AFTER_S", 60.0, IDLE_MIN_HOME_AFTER_S)
+    config.IDLE_BOREDOM_STEP_MINUTES = _env_at_least(
+        "IDLE_BOREDOM_STEP_MINUTES", 20.0, IDLE_MIN_BOREDOM_STEP_MINUTES, off=0.0
+    )
     config.IDLE_BOREDOM_MOVES = _env_names("IDLE_BOREDOM_MOVES", "boredom1,boredom2,boredom1")
     config.IDLE_YAWN_MOVE = os.getenv("IDLE_YAWN_MOVE", "tired1").strip()
     config.IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.3))

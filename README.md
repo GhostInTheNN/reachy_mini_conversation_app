@@ -113,10 +113,10 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 | `HF_TOKEN` | Optional token for Hugging Face access. Local endpoints receive only this explicitly configured token, and only when `REALTIME_API_KEY` is unset. |
 | `REALTIME_API_KEY` | Optional bearer token for a local endpoint (`HF_REALTIME_CONNECTION_MODE=local`), sent as `Authorization: Bearer <key>`. When set, it is sent instead of `HF_TOKEN`, so your Hugging Face token never reaches a self-hosted server. Ignored in deployed mode. |
 | `IDLE_MODE` | What the robot does while idle: `routine` (default) holds still at rest, with the idle routine's fidgets, antenna twitches and boredom; `still` only holds still; `breathing` is the upstream continuous breathing. See [Idle behaviour](#idle-behaviour). |
-| `IDLE_FIDGET_MIN_S` / `IDLE_FIDGET_MAX_S` | Seconds between fidgets, drawn at random between the two. Default `30` / `180`. |
-| `IDLE_TWITCH_MIN_S` / `IDLE_TWITCH_MAX_S` | Seconds between antenna twitches. Default `12` / `45`. |
-| `IDLE_HOME_AFTER_S` | Seconds of quiet before the routine starts, and the body turns back to front. Default `60`. |
-| `IDLE_BOREDOM_STEP_MINUTES` | Minutes of quiet between boredom stages; `0` turns boredom off. Default `20`. |
+| `IDLE_FIDGET_MIN_S` / `IDLE_FIDGET_MAX_S` | Seconds between fidgets, drawn at random between the two. Default `30` / `180`; the minimum is at least `3`. |
+| `IDLE_TWITCH_MIN_S` / `IDLE_TWITCH_MAX_S` | Seconds between antenna twitches. Default `12` / `45`; the minimum is at least `3`. |
+| `IDLE_HOME_AFTER_S` | Seconds of quiet before the routine starts, and the body turns back to front. Default `60`, at least `5`. |
+| `IDLE_BOREDOM_STEP_MINUTES` | Minutes of quiet between boredom stages; `0` turns boredom off, otherwise at least `0.5`. Default `20`. |
 | `IDLE_BOREDOM_MOVES` | Recorded emotions played as boredom stages, comma-separated; with the last one the robot dozes off. Default `boredom1,boredom2,boredom1`. |
 | `IDLE_YAWN_MOVE` | The recorded emotion yawned before dozing off; empty for none. Default `tired1`. |
 | `IDLE_YAWN_VOLUME` | Volume of the yawn's sound, from `0` (silent) to `1`, relative to the speaker volume. Default `0.3`. |
