@@ -54,6 +54,7 @@ from reachy_mini_conversation_app.settings_store import (
     load_settings_into_runtime,
 )
 from reachy_mini_conversation_app.language_routes import LanguageScope, register_language_methods
+from reachy_mini_conversation_app.audio.sound_file import decode_sound_file
 from reachy_mini_conversation_app.startup_settings import read_startup_settings, write_startup_settings
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies, initialize_tools
 from reachy_mini_conversation_app.nfc_daemon_client import NO_BOARD
@@ -312,6 +313,41 @@ class LocalStream:
     def seconds_since_activity(self) -> float:
         """Seconds since the live handler last saw conversation activity."""
         return time.monotonic() - self.handler.last_activity_time
+
+    # The idle routine's signals (idle_routine.IdleSignals), read from its own thread.
+
+    def last_interaction_at(self) -> float:
+        """Return when someone last interacted with the robot (``time.monotonic()``).
+
+        Conversation activity, speech heard by local detection, or a fresh /rpc unmute (a wakeword); not one
+        during the robot's own sounds, which can set the wakeword off. Raw sound in the room does not count.
+        """
+        handler = self.handler
+        return max(handler.last_activity_time, handler.last_local_speech_at or 0.0, self._fresh_unmute_at or 0.0)
+
+    def conversation_busy(self) -> bool:
+        """Return True while the robot speaks, a response is under way, or the user is heard speaking."""
+        handler = self.handler
+        speaking = handler.playback_pending_frames > 0 or time.monotonic() < handler.playback_until
+        return speaking or handler.response_active() or handler.listening()
+
+    def play_effect(self, path: str, gain: float) -> float:
+        """Play the sound file at ``path`` at ``gain`` through the speaker; return how long it plays, in seconds.
+
+        Decoded here and pushed like the assistant's voice, so its volume is the app's own: the SDK plays a file
+        only at the speaker's volume. A sound that cannot be decoded is not played (0.0), never at full volume.
+        """
+        sample_rate = self._robot.media.get_output_audio_samplerate()
+        try:
+            samples = decode_sound_file(path, sample_rate)
+        except Exception as e:
+            logger.warning("Could not decode %s; not playing it: %s", path, e)
+            return 0.0
+        if samples.size == 0:
+            return 0.0
+        samples = np.clip(samples * float(np.clip(gain, 0.0, 1.0)), -1.0, 1.0).astype(np.float32)
+        self._robot.media.push_audio_sample(samples)
+        return float(samples.size / sample_rate)
 
     def _backend_connected(self) -> bool:
         """Return whether the active handler currently has a realtime connection."""

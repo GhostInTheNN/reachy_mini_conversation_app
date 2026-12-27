@@ -2140,3 +2140,84 @@ def test_finish_speaking_blocks_the_caller_until_the_handler_is_done() -> None:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2)
         loop.close()
+
+
+# --- signals for the idle routine -----------------------------------------------------------------------------------
+
+
+def _signal_stream(nap: Any = None) -> tuple[LocalStream, MagicMock, FastAPI]:
+    handler = MagicMock()
+    handler.last_activity_time = 100.0
+    handler.last_local_speech_at = None
+    handler.playback_pending_frames = 0
+    handler.playback_until = 0.0
+    handler.response_active.return_value = False
+    handler.listening.return_value = False
+    app = FastAPI()
+    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), nap=nap)
+    stream = LocalStream(handler, robot, settings_app=app, tool_deps=deps)
+    stream._init_settings_ui_if_needed()
+    return stream, handler, app
+
+
+def test_the_last_interaction_is_activity_local_speech_or_a_fresh_unmute() -> None:
+    """Activity, speech heard locally and a wakeword unmute count; not an unmute during the robot's own sound."""
+    nap = MagicMock(mic_held=False, rested_since=None)
+    stream, handler, app = _signal_stream(nap)
+    assert stream.last_interaction_at() == 100.0
+    handler.last_local_speech_at = 150.0
+    assert stream.last_interaction_at() == 150.0
+
+    nap.mic_held = True
+    _rpc_call(app, "conversation.mic", {"muted": False})
+    assert stream.last_interaction_at() == 150.0
+    nap.mic_held = False
+    before = time.monotonic()
+    _rpc_call(app, "conversation.mic", {"muted": False})
+    assert stream.last_interaction_at() >= before
+
+
+@pytest.mark.parametrize("busy", ["playing", "pending", "response", "listening"])
+def test_the_conversation_is_busy_while_speaking_responding_or_listening(busy: str) -> None:
+    """Audio still playing or queued, a response under way, or the user heard: the idle routine holds off."""
+    stream, handler, _app = _signal_stream()
+    assert not stream.conversation_busy()
+    if busy == "playing":
+        handler.playback_until = time.monotonic() + 1.0
+    elif busy == "pending":
+        handler.playback_pending_frames = 2
+    elif busy == "response":
+        handler.response_active.return_value = True
+    else:
+        handler.listening.return_value = True
+    assert stream.conversation_busy()
+
+
+def test_an_effect_plays_scaled_and_never_louder_than_it_was(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sound effect is decoded, scaled by its gain and pushed like speech; its length comes back."""
+    pushed: list[np.ndarray] = []
+    media = SimpleNamespace(get_output_audio_samplerate=lambda: 16000, push_audio_sample=pushed.append)
+    stream = LocalStream(MagicMock(), SimpleNamespace(media=media))
+    monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: np.full(8000, 0.5, dtype=np.float32))
+
+    assert stream.play_effect("/sounds/yawn.ogg", 0.3) == pytest.approx(0.5)
+    assert len(pushed) == 1
+    assert pushed[0].dtype == np.float32
+    np.testing.assert_allclose(pushed[0], 0.15)
+    stream.play_effect("/sounds/yawn.ogg", 4.0)
+    np.testing.assert_allclose(pushed[1], 0.5)  # a gain above 1 is taken as 1
+
+
+def test_an_effect_that_cannot_be_decoded_is_not_played(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decoding failed: nothing is pushed (never the file at full volume), and it plays for no time."""
+    media = SimpleNamespace(get_output_audio_samplerate=lambda: 16000, push_audio_sample=MagicMock())
+    stream = LocalStream(MagicMock(), SimpleNamespace(media=media))
+
+    def fail(path: str, rate: int) -> np.ndarray:
+        raise RuntimeError("no decoder")
+
+    monkeypatch.setattr(console_mod, "decode_sound_file", fail)
+
+    assert stream.play_effect("/sounds/yawn.ogg", 0.3) == 0.0
+    media.push_audio_sample.assert_not_called()
