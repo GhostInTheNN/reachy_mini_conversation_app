@@ -146,7 +146,7 @@ With `IDLE_MODE=routine`, once nobody has interacted for `IDLE_HOME_AFTER_S` (no
 
 - **Fidgets** every 30 to 180 s: a glance to the side, a look up or down, a curious tilt, a look round with the body, now and then a double glance. Each is a quick move out (at least 12° at 25°/s on average), a hold of 1.5 to 4 s, and a return to rest.
 - **Antenna twitches** every 12 to 45 s, never within 6 s of a fidget: one or both antennas flicked, a double flick or a swivel.
-- **Boredom** every 20 minutes of quiet: a silent `boredom1`, then a silent `boredom2`; at 60 minutes another bored move, the `tired1` yawn played quietly (the app decodes its sound and plays it at `IDLE_YAWN_VOLUME`, with the microphone held shut so it cannot be heard as the user), then a nap. A sound that cannot be decoded is not played.
+- **Boredom** every 20 minutes of quiet: a silent `boredom1`, then a silent `boredom2`; at 60 minutes another bored move, the `tired1` yawn played quietly (the app decodes its sound and plays it at `IDLE_YAWN_VOLUME`, with the microphone held shut so it cannot be heard as the user), then a nap. A sound that cannot be decoded, or that would play over the conversation, is not played; the speech wobble is off while it plays. The robot does not doze off while a kitchen timer runs, so it is up when the timer rings; it dozes off once none does. If the last bored move is missing, the robot still dozes off.
 
 Nothing plays while the robot speaks, a response is under way or the user is heard, and listening, speaking or any other move cuts an idle move short. Nothing plays while napping either. The routine replaces upstream's random idle actions (a dance, emotion or head move every few minutes): apart from boredom, emotions come only from the conversation.
 

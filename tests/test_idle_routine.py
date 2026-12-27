@@ -85,7 +85,8 @@ class FakeSignals:
         self.events = events
         self.last = 0.0
         self.busy = False
-        self.sound_seconds = 9.0
+        self.timers = False
+        self.sound_seconds = 0.05  # the routine waits it out, really, before the nap
         self.during_sound: Any = None  # called while the yawn's sound starts
 
     def last_interaction_at(self) -> float:
@@ -95,6 +96,14 @@ class FakeSignals:
     def conversation_busy(self) -> bool:
         """Return whether a conversation is going on (settable)."""
         return self.busy
+
+    def timers_running(self) -> bool:
+        """Return whether a timer runs (settable)."""
+        return self.timers
+
+    def set_speech_wobble(self, enabled: bool) -> None:
+        """Log the change."""
+        self.events.append(("wobble", enabled))
 
     def play_effect(self, path: str, gain: float) -> float:
         """Log the sound and return its length."""
@@ -300,8 +309,10 @@ def test_boredom_then_a_quiet_yawn_then_a_nap() -> None:
     assert bench.events[:yawn_at] == [("move", "boredom1"), ("move", "boredom2"), ("move", "boredom1")]  # silent
     assert bench.events[yawn_at + 1 :] == [
         ("hold_mic", 4.0),  # the mic is shut before the sound starts...
+        ("wobble", False),  # the yawn moves the head itself
         ("sound", "/sounds/tired1.ogg", 0.3),
-        ("hold_mic", 9.0),  # ...and stays shut while it plays
+        ("hold_mic", 0.05),  # ...and stays shut while it plays
+        ("wobble", True),  # back on once the sound has played, before the nap
         ("nap",),
     ]
     bench.run(3600.0)
@@ -346,6 +357,69 @@ def test_an_unknown_boredom_move_is_skipped() -> None:
     bench = _bench(fidget_s=NO_FIDGETS, twitch_s=NO_FIDGETS, boredom_moves=("missing", "boredom2"), auto_nap=False)
     bench.run(2500.0, step=5.0)
     assert bench.events == [("move", "boredom2")]
+
+
+def test_a_missing_last_bored_move_still_dozes_off() -> None:
+    """The last stage's move is not in the library: it is skipped, and the robot still yawns and naps."""
+    bench = _bench(fidget_s=NO_FIDGETS, twitch_s=NO_FIDGETS, boredom_moves=("boredom1", "missing"))
+    bench.run(2500.0, step=5.0)
+    moves = [event[1] for event in bench.events if event[0] == "move"]
+    assert moves == ["boredom1", "tired1"]
+    assert bench.events[-1] == ("nap",)
+
+
+def test_the_robot_naps_even_with_the_emotions_unavailable() -> None:
+    """The emotion library fails to load (offline at first start): no bored move, no yawn, but still a nap."""
+    bench = _bench(fidget_s=NO_FIDGETS, twitch_s=NO_FIDGETS)
+
+    def offline() -> Any:
+        raise OSError("no network")
+
+    bench.routine._emotions = offline
+    bench.run(3700.0, step=5.0)
+    assert bench.events == [("nap",)]
+
+
+def test_a_yawn_sound_that_cannot_play_still_ends_in_a_nap() -> None:
+    """The sound is not played (busy, undecodable, no audio): the wobble comes back at once, and the robot naps."""
+    bench = _bench(fidget_s=NO_FIDGETS, twitch_s=NO_FIDGETS, boredom_moves=("boredom1",))
+    bench.signals.sound_seconds = 0.0
+    bench.run(1203.0)
+    yawn_at = bench.events.index(("move", "tired1"))
+    assert bench.events[yawn_at + 1 :] == [
+        ("hold_mic", 4.0),
+        ("wobble", False),
+        ("sound", "/sounds/tired1.ogg", 0.3),
+        ("wobble", True),
+        ("nap",),
+    ]
+
+
+def test_a_running_timer_puts_off_dozing_off() -> None:
+    """While a timer runs the robot stays up, fidgeting as usual; once none runs, it yawns and naps."""
+    bench = _bench(fidget_s=(30.0, 30.0), twitch_s=NO_FIDGETS, boredom_moves=("boredom1",))
+    bench.signals.timers = True
+    bench.run(1500.0)
+    names = [move.name for _, move in bench.manager.offered]
+    assert names.count("boredom1") == 1 and "tired1" not in names
+    assert names[-1] != "boredom1"  # fidgets go on meanwhile
+    assert ("nap",) not in bench.events
+    bench.signals.timers = False
+    bench.run(31.0)
+    assert ("move", "tired1") in bench.events and bench.events[-1] == ("nap",)
+
+
+def test_the_yawn_waits_for_the_robot_to_be_back_at_rest() -> None:
+    """After the last bored move the yawn is only offered at rest; until then, nothing."""
+    bench = _bench(fidget_s=NO_FIDGETS, twitch_s=NO_FIDGETS, boredom_moves=("boredom1",))
+    bench.run(1201.0 - 1.0)
+    bench.manager.at_rest = False
+    bench.run(30.0)
+    assert [event[1] for event in bench.events if event[0] == "move"] == ["boredom1"]
+    assert ("nap",) not in bench.events
+    bench.manager.at_rest = True
+    bench.run(1.0)
+    assert ("move", "tired1") in bench.events and bench.events[-1] == ("nap",)
 
 
 def test_no_doze_without_a_nap_controller() -> None:

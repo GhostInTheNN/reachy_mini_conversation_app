@@ -8,7 +8,8 @@ fresh wakeword unmute), the body turns back to front if a conversation left it t
   the body, now and then a double glance; each a quick move out, a hold, and back to rest facing home (``GlanceMove``);
 - antenna twitches, every ``twitch_s`` seconds and never within ``TWITCH_GAP_S`` of a fidget: the "alive" signal;
 - boredom, every ``boredom_step_s`` of quiet: a silent bored emotion for each of ``boredom_moves`` but the last;
-  with the last, the robot dozes off: the bored move, a yawn played quietly (``yawn_volume``), then a nap.
+  with the last, the robot dozes off: the bored move, a yawn played quietly (``yawn_volume``), then a nap. It does
+  not doze off while a kitchen timer runs, so it is up when the timer rings; it dozes off once none does.
 
 Nothing plays during a conversation: the routine holds off while the robot speaks, a response is under way or the
 user is heard, and the movement loop cuts an idle move short for any of these or any other move. Nothing plays
@@ -57,8 +58,8 @@ OFFER_TIMEOUT_S = 1.0
 FINISH_MARGIN_S = 2.0
 # After the movement loop refused a move (something else played), wait this long before offering another.
 RETRY_S = 2.0
-# The yawn follows the last bored move once the robot is back at rest, which takes a second at most.
-REST_WAIT_S = 3.0
+# The robot dozes off once its yawn's sound has played and the playback clock has passed it (0.1 s after).
+SOUND_TAIL_S = 0.2
 # How long stopping waits for the routine's thread: a nap it started may still be going down.
 STOP_TIMEOUT_S = 15.0
 
@@ -97,6 +98,14 @@ class IdleSignals(Protocol):
 
     def play_effect(self, path: str, gain: float) -> float:
         """Play a sound file at ``gain`` through the speaker; return how long it plays, 0.0 if it does not."""
+        ...
+
+    def timers_running(self) -> bool:
+        """Return True while a kitchen timer runs."""
+        ...
+
+    def set_speech_wobble(self, enabled: bool) -> None:
+        """Turn the speech wobble on or off."""
         ...
 
 
@@ -282,6 +291,9 @@ class IdleRoutine:
         self._quiet_since = clock()
         self._held = True
         self._boredom_stage = 0
+        # The last boredom stage is over: the robot yawns and naps once at rest, and no timer runs.
+        self._doze_due = False
+        self._timer_logged = False
         self._homed = False
         self._next_fidget_at = float("inf")
         self._next_twitch_at = float("inf")
@@ -340,6 +352,9 @@ class IdleRoutine:
             self._turn_body_home()
         if not self._manager.is_at_rest():
             return
+        if self._doze_due and not self._timer_keeps_awake():
+            self._doze_off(self._quiet_since)
+            return
         settings = self._settings
         if (
             settings.boredom_step_s > 0
@@ -368,6 +383,7 @@ class IdleRoutine:
         self._held = False
         self._quiet_since = since
         self._boredom_stage = 0
+        self._doze_due = False
         self._homed = False
         self._next_fidget_at = since + settings.home_after_s + self._rng.uniform(*settings.fidget_s)
         self._next_twitch_at = since + settings.home_after_s + self._rng.uniform(*settings.twitch_s)
@@ -389,31 +405,56 @@ class IdleRoutine:
         final = self._boredom_stage == len(settings.boredom_moves) - 1
         move = self._emotion(name)
         if move is None:
+            # Skipped (not in the library, or the library unavailable offline): the last stage still dozes off.
             self._boredom_stage += 1
+            self._doze_due = final
             return
         since = self._quiet_since
         if not self._offer(move, now):
             return
         logger.info("Quiet for %.0f min: %s", (now - since) / 60.0, name)
         self._boredom_stage += 1
-        if self._await(move) and final:
-            self._doze_off(since)
+        # Cut short, the move gave way to the conversation, which restarts the quiet anyway.
+        self._doze_due = self._await(move) and final
+
+    def _timer_keeps_awake(self) -> bool:
+        """Return True while a timer runs: dozing off waits, so the robot is up when it rings."""
+        if not self._signals.timers_running():
+            self._timer_logged = False
+            return False
+        if not self._timer_logged:
+            logger.info("Not dozing off while a timer runs")
+            self._timer_logged = True
+        return True
 
     def _doze_off(self, since: float) -> None:
-        """Yawn quietly, then nap; a cut, an interaction or a stop on the way keeps the robot up."""
+        """Yawn quietly, then nap; a cut, an interaction or a stop on the way keeps the robot up.
+
+        Called at rest. A yawn the loop refuses is offered again later; anything else settles it.
+        """
         settings, nap = self._settings, self._nap
         if nap is None or not settings.auto_nap:
+            self._doze_due = False
             return
         yawn = self._emotion(settings.yawn_move) if settings.yawn_move else None
         if yawn is not None:
-            # The loop only takes an idle move at rest: the bored move ended elsewhere, and returns first.
-            if self._interrupted(since) or not self._wait_for_rest() or not self._offer(yawn, self._clock()):
-                logger.info("Not dozing off: the yawn could not play")
+            if self._interrupted(since) or not self._offer(yawn, self._clock()):
+                logger.debug("The yawn could not play; trying again later")
                 return
-            self._play_yawn_sound(yawn, nap)
-            if not self._await(yawn):
-                logger.info("Not dozing off: the yawn was cut short")
-                return
+            self._doze_due = False
+            wobble_paused = False
+            try:
+                sound_ends, wobble_paused = self._play_yawn_sound(yawn, nap)
+                if not self._await(yawn):
+                    logger.info("Not dozing off: the yawn was cut short")
+                    return
+                # The sound outlasts the move: nap once it has played, so the two do not overlap.
+                if self._stop.wait(max(0.0, sound_ends - time.monotonic())):
+                    return
+            finally:
+                if wobble_paused and not (self._nap is not None and self._nap.napping):
+                    self._signals.set_speech_wobble(True)
+        self._doze_due = False
         if self._interrupted(since):
             logger.info("Not dozing off: interrupted")
             return
@@ -422,18 +463,26 @@ class IdleRoutine:
         if "error" in result:
             logger.warning("Could not doze off: %s", result["error"])
 
-    def _play_yawn_sound(self, yawn: IdleEmotionMove, nap: NapController) -> None:
-        """Play the yawn's sound at ``yawn_volume``, the microphone held shut meanwhile so it is not heard as the user.
+    def _play_yawn_sound(self, yawn: IdleEmotionMove, nap: NapController) -> tuple[float, bool]:
+        """Play the yawn's sound at ``yawn_volume``; return when it ends, and whether the speech wobble is off.
 
-        The SDK has no volume per sound: the app decodes it and plays it scaled. One that cannot be decoded is not
-        played; it never plays at full volume.
+        It ends at a ``time.monotonic()`` time. The speech wobble is off while it plays: the yawn moves the head
+        itself. The microphone is held shut meanwhile, so the sound is not heard as the user. The SDK has no volume per
+        sound: the app decodes it and plays it scaled. One that cannot be decoded is not played; it never plays
+        at full volume.
         """
         volume = self._settings.yawn_volume
         path = yawn.sound_path
         if path is None or volume <= 0.0:
-            return
+            return time.monotonic(), False
         nap.hold_mic_for(yawn.duration)
-        nap.hold_mic_for(self._signals.play_effect(path, volume))
+        self._signals.set_speech_wobble(False)
+        seconds = self._signals.play_effect(path, volume)
+        if seconds <= 0.0:
+            self._signals.set_speech_wobble(True)
+            return time.monotonic(), False
+        nap.hold_mic_for(seconds)
+        return time.monotonic() + seconds + SOUND_TAIL_S, True
 
     def _interrupted(self, since: float) -> bool:
         """Return True if the routine stopped, the robot naps, or someone interacted since ``since``."""
@@ -451,14 +500,6 @@ class IdleRoutine:
         except Exception as e:
             logger.warning("Idle move %r unavailable: %s", name, e)
             return None
-
-    def _wait_for_rest(self) -> bool:
-        """Wait up to ``REST_WAIT_S`` for the robot to be back at rest; return whether it is."""
-        deadline = time.monotonic() + REST_WAIT_S
-        while not self._manager.is_at_rest():
-            if self._stop.wait(0.05) or time.monotonic() >= deadline:
-                return False
-        return True
 
     def _play(self, move: IdleMove, now: float) -> bool:
         """Offer ``move`` and wait for it to end; return whether it played (through or cut short)."""
