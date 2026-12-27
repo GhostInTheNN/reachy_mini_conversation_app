@@ -296,14 +296,15 @@ def run(
             stream_manager.emit_phase("ended", "sleep")
             sleep_error: str | None = None
 
+            # First, so no idle move starts and no nap goes down meanwhile (one going down finishes), and so a
+            # yawn it was playing can't turn the speech wobble back on after the line below.
+            if idle_routine is not None:
+                idle_routine.stop()
+
             try:
                 robot.disable_wobbling()
             except Exception as e:
                 logger.debug("Error disabling wobbling before sleep: %s", e)
-
-            # First, so no idle move starts and no nap goes down meanwhile (one going down finishes).
-            if idle_routine is not None:
-                idle_routine.stop()
             # No nap or wake from here on. A napping robot is already parked and in the sleep pose; a body
             # pushed round during the nap is brought back to front gently first.
             nap_controller.front_before_exit()

@@ -395,6 +395,18 @@ def test_a_yawn_sound_that_cannot_play_still_ends_in_a_nap() -> None:
     ]
 
 
+def test_stopping_during_the_yawn_leaves_the_wobble_off_and_does_not_nap() -> None:
+    """The app shuts down mid-yawn: its sleep move runs with the wobble off, so the routine must not turn it back on."""
+    bench = _bench(fidget_s=NO_FIDGETS, twitch_s=NO_FIDGETS, boredom_moves=("boredom1",))
+    bench.signals.during_sound = bench.routine._stop.set
+    bench.run(1203.0)
+    yawn_at = bench.events.index(("move", "tired1"))
+    after = bench.events[yawn_at + 1 :]
+    assert ("wobble", False) in after
+    assert ("wobble", True) not in after
+    assert ("nap",) not in after
+
+
 def test_a_running_timer_puts_off_dozing_off() -> None:
     """While a timer runs the robot stays up, fidgeting as usual; once none runs, it yawns and naps."""
     bench = _bench(fidget_s=(30.0, 30.0), twitch_s=NO_FIDGETS, boredom_moves=("boredom1",))

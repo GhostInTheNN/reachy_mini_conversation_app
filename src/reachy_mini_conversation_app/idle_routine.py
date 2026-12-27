@@ -452,7 +452,8 @@ class IdleRoutine:
                 if self._stop.wait(max(0.0, sound_ends - time.monotonic())):
                     return
             finally:
-                if wobble_paused and not (self._nap is not None and self._nap.napping):
+                # Not when stopping: the app's shutdown has turned the wobble off for its sleep move.
+                if wobble_paused and not self._stop.is_set() and not (self._nap is not None and self._nap.napping):
                     self._signals.set_speech_wobble(True)
         self._doze_due = False
         if self._interrupted(since):
