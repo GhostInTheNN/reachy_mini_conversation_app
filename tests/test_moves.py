@@ -602,6 +602,38 @@ def test_an_offered_idle_move_plays_through_and_says_so() -> None:
     assert manager.get_status()["idle_move"] is None
 
 
+def _rotation_deg(a: np.ndarray, b: np.ndarray) -> float:
+    cos = (np.trace(a[:3, :3].T @ b[:3, :3]) - 1.0) / 2.0
+    return float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+
+
+def test_a_glance_cut_by_listening_returns_to_rest_without_a_jump() -> None:
+    """On the loop: a glance, cut mid-way by listening, then the return to rest; no tick jumps.
+
+    No tick moves the head or antennas more than a quick, smooth move would.
+    """
+    rig = Rig(FakeRobot(0.0))
+    rig.run(1.0)
+    start = len(rig.robot.heads) - 1
+    glance = _glance(seconds=0.5, hold=1.0)
+    rig.manager._command_queue.put(("offer_idle_move", glance))  # as offer_idle_move posts it
+    rig.run(0.4)
+    assert glance.started.is_set() and rig.manager.state.current_move is glance
+    assert np.degrees(abs(head_yaw(rig.robot.head))) > 10.0
+    rig.manager.set_listening(True)
+    rig.run(1.5)
+    assert glance.finished.is_set() and not glance.completed
+    assert rig.manager.state.current_move is None
+    np.testing.assert_allclose(rig.robot.head, np.eye(4), atol=1e-4)  # at rest, as the kinematics land it
+    heads = rig.robot.heads[start:]
+    steps = [_rotation_deg(a, b) for a, b in zip(heads, heads[1:])]
+    shifts = [float(np.linalg.norm(b[:3, 3] - a[:3, 3])) for a, b in zip(heads, heads[1:])]
+    assert max(steps) < 2.0  # under 120°/s at any tick: no jump, out, at the cut or back
+    assert max(shifts) < 1e-3
+    antennas = np.asarray(rig.robot.antenna_log[start:])
+    assert np.max(np.abs(np.diff(antennas, axis=0))) < np.deg2rad(2.0)
+
+
 def test_an_idle_move_is_refused_without_a_running_loop() -> None:
     """Offered with the movement loop stopped (a nap, shutdown), a move is over at once, never started."""
     manager = MovementManager(MagicMock())
