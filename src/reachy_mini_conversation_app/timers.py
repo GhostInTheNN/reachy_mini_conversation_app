@@ -104,6 +104,10 @@ class TimerBoard:
         logger.info("Timer %s started: %s%s", timer.id, describe_duration(seconds), f" ({label})" if label else "")
         return timer
 
+    def running(self) -> bool:
+        """Return True while any timer runs; unlike the rest, safe from any thread (it reads the count once)."""
+        return len(self._timers) > 0
+
     def timers(self) -> list[Timer]:
         """Return the running timers, the soonest to end first."""
         return sorted(self._timers.values(), key=lambda timer: timer.ends_at)

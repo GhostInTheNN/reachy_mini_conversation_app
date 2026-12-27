@@ -370,3 +370,15 @@ async def test_a_timer_ends_at_the_robot_local_time_from_tz_set_after_start(monk
     monkeypatch.setenv("TZ", "America/New_York")
     assert (await SetTimer()(_deps(board), minutes=10))["ends_at"] == "08:10:00"
     board.cancel(board.timers())
+
+
+@pytest.mark.asyncio
+async def test_running_says_whether_any_timer_runs() -> None:
+    """``running`` is what the idle routine reads, from its own thread, before dozing off."""
+    board = TimerBoard()
+    assert not board.running()
+    timer = board.start(60)
+    assert board.running()
+    assert not isinstance(timer, str)
+    board.cancel([timer])
+    assert not board.running()
