@@ -8,26 +8,26 @@ logger = logging.getLogger(__name__)
 
 
 class IdleDoNothing(Tool):
-    """Explicitly choose no action during an idle turn."""
+    """Explicitly take no action."""
 
     name = "idle_do_nothing"
     description = (
-        "Use only in response to an idle time update when you intentionally want Reachy to stay still and silent "
-        "instead of choosing another idle action."
+        "Explicitly take no action and stay still and silent. Rarely needed: in a normal conversation turn, "
+        "just answer."
     )
     parameters_schema = {
         "type": "object",
         "properties": {
             "reason": {
                 "type": "string",
-                "description": "Optional reason for staying idle during this idle turn.",
+                "description": "Optional reason for taking no action.",
             },
         },
         "required": [],
     }
 
     async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
-        """Stay still and silent for the current idle turn."""
+        """Take no action."""
         reason = kwargs.get("reason", "idle turn")
         logger.info("Tool call: idle_do_nothing reason=%s", reason)
         return {"status": "idle", "reason": reason}
