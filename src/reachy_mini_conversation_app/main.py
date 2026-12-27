@@ -133,6 +133,7 @@ def run(
     from reachy_mini_conversation_app.timers import TimerBoard
     from reachy_mini_conversation_app.napping import NapController
     from reachy_mini_conversation_app.local_time import apply_process_timezone
+    from reachy_mini_conversation_app.idle_routine import IdleRoutine
     from reachy_mini_conversation_app.settings_store import load_settings_into_runtime
     from reachy_mini_conversation_app.startup_settings import load_startup_settings_into_runtime
 
@@ -269,6 +270,11 @@ def run(
     if effective_settings_app is not None:
         stream_manager._init_settings_ui_if_needed()
 
+    # Fidgets, antenna twitches and boredom while idle; started once the movement loop runs.
+    idle_routine = (
+        IdleRoutine(movement_manager, stream_manager, nap_controller) if config.IDLE_MODE == "routine" else None
+    )
+
     go_to_sleep_lock = threading.Lock()
     go_to_sleep_requested = threading.Event()
 
@@ -295,6 +301,9 @@ def run(
             except Exception as e:
                 logger.debug("Error disabling wobbling before sleep: %s", e)
 
+            # First, so no idle move starts and no nap goes down meanwhile (one going down finishes).
+            if idle_routine is not None:
+                idle_routine.stop()
             # No nap or wake from here on. A napping robot is already parked and in the sleep pose; a body
             # pushed round during the nap is brought back to front gently first.
             nap_controller.front_before_exit()
@@ -369,6 +378,8 @@ def run(
 
     # Each async service → its own thread/loop
     movement_manager.start()
+    if idle_routine is not None:
+        idle_routine.start()
     # Audio-reactive head motion is driven by the daemon's wobbler, which
     # taps the media pipeline at push_audio_sample. The console stream pushes
     # assistant audio through that pipeline directly.
@@ -414,6 +425,9 @@ def run(
         # the daemon returns it to neutral once the process exits. That
         # return is quick, so a turned body is parked at front first, at a
         # safe speed (a no-op once go_to_sleep or a nap has stopped the loop).
+        # The idle routine stops first, so no idle move starts and no nap goes down meanwhile.
+        if idle_routine is not None:
+            idle_routine.stop()
         nap_controller.front_before_exit()  # else the daemon brings a body pushed during a nap back, fast
         nap_controller.close()
         if not nap_controller.resting:  # a napping robot stays down in its sleep pose
