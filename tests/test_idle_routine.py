@@ -426,6 +426,8 @@ def test_every_twitch_flicks_clearly_and_ends_at_rest_holding_the_head(seed: int
     antennas = np.asarray([move.evaluate(float(t))[1] for t in times])
     assert np.max(np.abs(antennas - np.asarray(REST_ANTENNAS))) >= np.deg2rad(25.0) - 1e-9
     assert move.duration < 1.5
+    travel = np.max(np.sum(np.abs(np.diff(antennas, axis=0)), axis=0))
+    assert travel / move.duration <= idle_routine.TWITCH_RAD_PER_S + 1e-6  # gentle on motors that twitch for hours
     head, end_antennas, body_yaw = move.evaluate(move.duration)
     np.testing.assert_allclose(head, held)
     np.testing.assert_allclose(end_antennas, REST_ANTENNAS)

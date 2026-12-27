@@ -75,10 +75,12 @@ BODY_LOOK_HEAD_DEG = (10.0, 15.0)
 DOUBLE_GLANCE_YAW_DEG = (20.0, 30.0)
 DOUBLE_GLANCE_HOLD_S = (1.5, 2.5)
 # Antenna twitches: a quick flick forward and back (positive raw angles tip the right antenna forward, negative
-# the left one), each step at least TWITCH_STEP_S long, at most TWITCH_RAD_PER_S on average.
+# the left one), each step at least TWITCH_STEP_S long, at most TWITCH_RAD_PER_S on average. Quick, because slow
+# motion shakes on this hardware, but these motors twitch for hours: 3 rad/s (172°/s) is 1.5 times the app's
+# ANTENNA_RAD_PER_S for posed antennas, a flick of 25-40° taking 0.15-0.23 s each way.
 TWITCH_DEG = (25.0, 40.0)
 TWITCH_STEP_S = (0.12, 0.2)
-TWITCH_RAD_PER_S = 5.0
+TWITCH_RAD_PER_S = 3.0
 TWITCH_GAP_S = 6.0
 
 
