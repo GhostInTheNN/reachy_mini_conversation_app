@@ -188,6 +188,46 @@ def _env_gestures_level() -> str:
     return level
 
 
+# What the robot does while idle: "routine" holds still at rest, with the idle routine's fidgets, antenna twitches
+# and boredom (idle_routine.py); "still" only holds still; "breathing" is upstream's continuous breathing.
+IDLE_MODES = ("routine", "still", "breathing")
+DEFAULT_IDLE_MODE = "routine"
+
+
+def _env_idle_mode() -> str:
+    """Read IDLE_MODE, falling back to the default when absent or unknown."""
+    raw = os.getenv("IDLE_MODE")
+    if raw is None or not raw.strip():
+        return DEFAULT_IDLE_MODE
+    mode = raw.strip().lower()
+    if mode not in IDLE_MODES:
+        logger.warning("Unknown IDLE_MODE=%r, using %s", raw, DEFAULT_IDLE_MODE)
+        return DEFAULT_IDLE_MODE
+    return mode
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    """Parse a number from the environment, at least ``minimum``; the default when absent or invalid."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Invalid number for %s=%r, using default=%s", name, raw, default)
+        return default
+    if not value >= minimum:  # NaN too
+        logger.warning("%s=%r is below %s, using default=%s", name, raw, minimum, default)
+        return default
+    return value
+
+
+def _env_names(name: str, default: str) -> tuple[str, ...]:
+    """Parse a comma-separated list of names from the environment; blank entries are dropped."""
+    raw = os.getenv(name)
+    return tuple(part.strip() for part in (default if raw is None else raw).split(",") if part.strip())
+
+
 APP_TIMEOUT_MINUTES_ENV = "REACHY_MINI_APP_TIMEOUT_MINUTES"
 DEFAULT_APP_TIMEOUT_MINUTES = 1440.0
 
@@ -394,6 +434,18 @@ class Config:
     GESTURES_LEVEL = _env_gestures_level()
     # Face following (the head_tracking tool); false removes it everywhere.
     FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
+    # Idle behaviour (see IDLE_MODES and idle_routine.py); read at startup.
+    IDLE_MODE = _env_idle_mode()
+    IDLE_FIDGET_MIN_S = _env_float("IDLE_FIDGET_MIN_S", 30.0)
+    IDLE_FIDGET_MAX_S = _env_float("IDLE_FIDGET_MAX_S", 180.0)
+    IDLE_TWITCH_MIN_S = _env_float("IDLE_TWITCH_MIN_S", 12.0)
+    IDLE_TWITCH_MAX_S = _env_float("IDLE_TWITCH_MAX_S", 45.0)
+    IDLE_HOME_AFTER_S = _env_float("IDLE_HOME_AFTER_S", 60.0)
+    IDLE_BOREDOM_STEP_MINUTES = _env_float("IDLE_BOREDOM_STEP_MINUTES", 20.0)
+    IDLE_BOREDOM_MOVES = _env_names("IDLE_BOREDOM_MOVES", "boredom1,boredom2,boredom1")
+    IDLE_YAWN_MOVE = os.getenv("IDLE_YAWN_MOVE", "tired1").strip()
+    IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.3))
+    IDLE_AUTO_NAP = _env_flag("IDLE_AUTO_NAP", default=True)
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
     # Optional bearer for HF_REALTIME_CONNECTION_MODE=local; HF_TOKEN is used when unset.
     REALTIME_API_KEY = os.getenv(REALTIME_API_KEY_ENV)
@@ -518,6 +570,17 @@ def refresh_runtime_config_from_env() -> None:
     config.GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     config.GESTURES_LEVEL = _env_gestures_level()
     config.FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
+    config.IDLE_MODE = _env_idle_mode()
+    config.IDLE_FIDGET_MIN_S = _env_float("IDLE_FIDGET_MIN_S", 30.0)
+    config.IDLE_FIDGET_MAX_S = _env_float("IDLE_FIDGET_MAX_S", 180.0)
+    config.IDLE_TWITCH_MIN_S = _env_float("IDLE_TWITCH_MIN_S", 12.0)
+    config.IDLE_TWITCH_MAX_S = _env_float("IDLE_TWITCH_MAX_S", 45.0)
+    config.IDLE_HOME_AFTER_S = _env_float("IDLE_HOME_AFTER_S", 60.0)
+    config.IDLE_BOREDOM_STEP_MINUTES = _env_float("IDLE_BOREDOM_STEP_MINUTES", 20.0)
+    config.IDLE_BOREDOM_MOVES = _env_names("IDLE_BOREDOM_MOVES", "boredom1,boredom2,boredom1")
+    config.IDLE_YAWN_MOVE = os.getenv("IDLE_YAWN_MOVE", "tired1").strip()
+    config.IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.3))
+    config.IDLE_AUTO_NAP = _env_flag("IDLE_AUTO_NAP", default=True)
 
 
 # Files the app writes into its instance directory, migrated once when the

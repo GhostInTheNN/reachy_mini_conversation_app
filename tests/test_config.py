@@ -102,3 +102,57 @@ def test_gestures_level_follows_environment(
     monkeypatch.setattr(config.config, "GESTURES_LEVEL", "unset")
     config.refresh_runtime_config_from_env()
     assert config.config.GESTURES_LEVEL == expected
+
+
+@pytest.mark.parametrize(("raw_value", "expected"), [(None, "routine"), (" Still ", "still"), ("dance", "routine")])
+def test_idle_mode_follows_environment(monkeypatch: pytest.MonkeyPatch, raw_value: str | None, expected: str) -> None:
+    """IDLE_MODE defaults to the idle routine, accepts any case and ignores unknown modes."""
+    if raw_value is None:
+        monkeypatch.delenv("IDLE_MODE", raising=False)
+    else:
+        monkeypatch.setenv("IDLE_MODE", raw_value)
+    monkeypatch.setattr(config.config, "IDLE_MODE", "unset")
+    config.refresh_runtime_config_from_env()
+    assert config.config.IDLE_MODE == expected
+
+
+def test_idle_knobs_default_and_follow_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The idle routine's knobs have their defaults; set values are read, invalid or negative ones ignored."""
+    for name in (
+        "IDLE_FIDGET_MIN_S",
+        "IDLE_FIDGET_MAX_S",
+        "IDLE_TWITCH_MIN_S",
+        "IDLE_TWITCH_MAX_S",
+        "IDLE_HOME_AFTER_S",
+        "IDLE_BOREDOM_STEP_MINUTES",
+        "IDLE_BOREDOM_MOVES",
+        "IDLE_YAWN_MOVE",
+        "IDLE_YAWN_VOLUME",
+        "IDLE_AUTO_NAP",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    config.refresh_runtime_config_from_env()
+    cfg = config.config
+    assert (cfg.IDLE_FIDGET_MIN_S, cfg.IDLE_FIDGET_MAX_S, cfg.IDLE_TWITCH_MIN_S, cfg.IDLE_TWITCH_MAX_S) == (
+        30.0,
+        180.0,
+        12.0,
+        45.0,
+    )
+    assert (cfg.IDLE_HOME_AFTER_S, cfg.IDLE_BOREDOM_STEP_MINUTES) == (60.0, 20.0)
+    assert cfg.IDLE_BOREDOM_MOVES == ("boredom1", "boredom2", "boredom1")
+    assert (cfg.IDLE_YAWN_MOVE, cfg.IDLE_YAWN_VOLUME, cfg.IDLE_AUTO_NAP) == ("tired1", 0.3, True)
+
+    monkeypatch.setenv("IDLE_FIDGET_MIN_S", "5")
+    monkeypatch.setenv("IDLE_TWITCH_MIN_S", "soon")
+    monkeypatch.setenv("IDLE_HOME_AFTER_S", "-1")
+    monkeypatch.setenv("IDLE_BOREDOM_STEP_MINUTES", "0")
+    monkeypatch.setenv("IDLE_BOREDOM_MOVES", " sad1 , ,boredom2 ")
+    monkeypatch.setenv("IDLE_YAWN_MOVE", "")
+    monkeypatch.setenv("IDLE_YAWN_VOLUME", "3")
+    monkeypatch.setenv("IDLE_AUTO_NAP", "false")
+    config.refresh_runtime_config_from_env()
+    assert (cfg.IDLE_FIDGET_MIN_S, cfg.IDLE_TWITCH_MIN_S, cfg.IDLE_HOME_AFTER_S) == (5.0, 12.0, 60.0)
+    assert cfg.IDLE_BOREDOM_STEP_MINUTES == 0.0  # boredom off
+    assert cfg.IDLE_BOREDOM_MOVES == ("sad1", "boredom2")
+    assert (cfg.IDLE_YAWN_MOVE, cfg.IDLE_YAWN_VOLUME, cfg.IDLE_AUTO_NAP) == ("", 1.0, False)
