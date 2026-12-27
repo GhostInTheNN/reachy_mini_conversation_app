@@ -25,7 +25,7 @@ ALIASES = {"perked": "up", "perk": "up", "droopy": "down", "droop": "down", "res
 MAX_RAW_DEG = 80.0
 # Shortest change of pose; a longer one takes longer (see AntennaMove).
 STEP_SECONDS = 0.4
-# How long a pose is held before idle breathing brings the antennas back to rest; another move cuts it short.
+# How long a pose is held before the idle return to rest brings the antennas back; another move cuts it short.
 HOLD_SECONDS = 4.0
 
 

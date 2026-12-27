@@ -66,7 +66,7 @@ async def test_look_to_its_limits_keeps_the_body_while_speaking(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body_deg", BODIES)
 async def test_look_reaches_the_pose_relative_to_the_body_holds_it_then_relaxes(body_deg: float) -> None:
-    """Yaw left and pitch up are relative to the body; the pose holds, then breathing brings the head back."""
+    """Yaw left and pitch up are relative to the body; the pose holds, then the return to rest brings the head back."""
     rig = Rig(FakeRobot(body_deg))
     await Look()(_deps(rig), yaw=30, pitch=15)
     trace = rig.run(2.0)
@@ -166,10 +166,7 @@ async def test_look_rejects_angles_that_are_not_numbers(bad: dict[str, Any]) -> 
 
 
 def _assert_gentle_antennas(robot: FakeRobot, start: int = 0, seconds: float | None = None) -> None:
-    """For ``seconds`` from tick ``start``, the antennas move no faster than an antenna step's minimum-jerk peak.
-
-    Only the antenna move is checked: idle breathing has a jump of its own as it ends its glide to rest.
-    """
+    """For ``seconds`` from tick ``start``, the antennas move no faster than an antenna step's minimum-jerk peak."""
     end = None if seconds is None else start + int(round(seconds / TICK))
     log = np.asarray(robot.antenna_log[start:end])
     assert np.abs(np.diff(log, axis=0)).max(initial=0.0) <= ANTENNA_RAD_PER_S * 1.875 * TICK * 1.05
@@ -228,26 +225,25 @@ async def test_antennas_after_turning_left_and_a_look_keep_both() -> None:
 
 
 @pytest.mark.asyncio
-async def test_antennas_hold_then_relax_to_breathing() -> None:
-    """After its hold, the pose gives way to idle breathing, which brings the antennas back around rest."""
+async def test_antennas_hold_then_return_to_rest() -> None:
+    """After its hold, the pose gives way to the idle return to rest, which brings the antennas back there."""
     rig = Rig(FakeRobot(0.0))
     await MoveAntennas()(_deps(rig), preset="down")
     rig.run(2.0)
     assert rig.robot.antennas == pytest.approx(DROOPY, abs=1e-3)
     rig.run(5.0)
-    assert np.max(np.abs(np.subtract(rig.robot.antennas, REST_ANTENNAS))) < np.deg2rad(16.0)
+    assert rig.robot.antennas == pytest.approx(REST_ANTENNAS, abs=np.deg2rad(2.0))
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("preset", ["up", "down", "curious"])
-async def test_no_antenna_jumps_when_breathing_takes_over(preset: str) -> None:
-    """From the hold back to idle breathing, through its glide and into its sway, every antenna step is small."""
+async def test_no_antenna_jumps_when_the_rest_takes_over(preset: str) -> None:
+    """From the hold back to rest, and still there after, the antennas move no faster than an antenna step."""
     rig = Rig(FakeRobot(0.0))
     await MoveAntennas()(_deps(rig), preset=preset)
     rig.run(10.0)
-    # From the end of the move's own swing (its speed is checked above) through the hold and the hand-over.
-    log = np.asarray(rig.robot.antenna_log)[int(1.5 / TICK) :]
-    assert np.abs(np.diff(log, axis=0)).max() < np.deg2rad(1.5)
+    _assert_gentle_antennas(rig.robot)
+    assert rig.robot.antenna_log[-1] == pytest.approx(REST_ANTENNAS, abs=np.deg2rad(2.0))
 
 
 @pytest.mark.asyncio
@@ -391,7 +387,7 @@ async def test_a_nod_or_shake_swings_gently_about_the_head_pose(body_deg: float,
     assert min(swings) < -5.0 and max(swings) > 5.0
     first = swings[int(round(0.1 / TICK))]
     assert first < 0.0 if axis == "pitch" else first > 0.0  # a nod goes down first, a shake left first
-    # It ended where it began, the look's pose; breathing relaxes the head from there.
+    # It ended where it began, the look's pose; the return to rest relaxes the head from there.
     np.testing.assert_allclose(heads[-1], held, atol=2e-3)
 
 

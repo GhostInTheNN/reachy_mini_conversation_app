@@ -1,12 +1,15 @@
 """Movement system driving sequential primary moves.
 
 Design overview
-- Primary moves (emotions, dances, goto, breathing) are mutually exclusive and run
+- Primary moves (emotions, dances, goto, rest) are mutually exclusive and run
   sequentially.
 - There is a single control point to the robot: `ReachyMini.set_target`.
 - The control loop runs near 100 Hz and is phase-aligned via a monotonic clock.
-- Idle behaviour starts an infinite `BreathingMove` after a short inactivity delay
-  unless listening is active.
+- Idle, the robot holds still at rest: a pose left elsewhere returns there with a quick `RestMove`, then every
+  tick sends the same target. Slow continuous motion makes the head shake (stick-slip in the head's ball joints,
+  upstream issue pollen-robotics/reachy_mini_conversation_app#224), so the upstream `BreathingMove` only runs with
+  `IDLE_MODE=breathing`. The idle routine (`idle_routine.py`) offers short moves of its own (`IdleMove`), which
+  play only while nothing else does and give way to anything else.
 
 Threading model
 - A dedicated worker thread owns all real-time state and issues `set_target`
@@ -18,7 +21,7 @@ Units and frames
 - Antennas and `body_yaw` are in radians.
 - Head poses are in the world frame. The body has a home direction (`body_home_yaw`), within
   `BODY_HOME_LIMIT` of front: what the body faces when the app starts, then the end of the last
-  body turn (`queue_body_turn`). Breathing and the listening settle rest facing it, recorded
+  body turn (`queue_body_turn`). The return to rest and the listening settle rest facing it, recorded
   emotions, gestures and dances play turned toward it, and `BodyGotoMove`s are planned relative to
   it, so a body turn stays until another turn.
 
@@ -50,6 +53,7 @@ from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.move import Move
 from reachy_mini.utils.interpolation import compose_world_offset, linear_pose_interpolation
+from reachy_mini.motion.recorded_move import RecordedMoves
 from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.dance_emotion_moves import DanceQueueMove, EmotionQueueMove
 
@@ -112,6 +116,12 @@ SETTLE_ANTENNA_DEG_PER_S = 45.0
 SETTLE_BODY_DEG_PER_S = 10.0
 SETTLE_MIN_SECONDS = 1.0
 SETTLE_MAX_SECONDS = 4.0
+# Otherwise a pose left away from rest returns quickly (RestMove), at these average speeds and in at least
+# REST_MIN_SECONDS; the body at BODY_TURN_DEG_PER_S. Quick, purposeful motion stays clean where a slow glide shakes.
+REST_HEAD_DEG_PER_S = 40.0
+REST_HEAD_MM_PER_S = 40.0
+REST_ANTENNA_DEG_PER_S = 110.0  # within ANTENNA_RAD_PER_S
+REST_MIN_SECONDS = 0.35
 MOVE_BLEND_SECONDS = 0.6
 # Average speed of a planned antenna step (AntennaMove), radians per second; minimum jerk peaks at 1.875 times it.
 ANTENNA_RAD_PER_S = 2.0
@@ -347,8 +357,8 @@ def blend_full_body_pose(start: FullBodyPose, target: FullBodyPose, progress: fl
     return head, antennas, (1.0 - eased) * start[2] + eased * target[2]
 
 
-def _settle_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
-    """Return how long a slow glide from ``pose`` back to rest takes, or 0.0 when it is already there.
+def _distance_from_rest(pose: FullBodyPose, home_body_yaw: float) -> tuple[float, float, float, float] | None:
+    """Return how far ``pose`` is from rest: head degrees and mm, antenna and body degrees; None when it is there.
 
     Rest has the head neutral relative to the body and the body facing ``home_body_yaw``.
     """
@@ -360,7 +370,16 @@ def _settle_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
     antenna_degrees = float(np.degrees(np.max(np.abs(np.asarray(antennas) - np.asarray(REST_ANTENNAS)))))
     body_degrees = abs(float(np.degrees(body_yaw)))
     if head_degrees < 1.0 and head_mm < 1.0 and antenna_degrees < 2.0 and body_degrees < 1.0:
+        return None
+    return head_degrees, head_mm, antenna_degrees, body_degrees
+
+
+def _settle_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
+    """Return how long a slow glide from ``pose`` back to rest takes, or 0.0 when it is already there."""
+    distance = _distance_from_rest(pose, home_body_yaw)
+    if distance is None:
         return 0.0
+    head_degrees, head_mm, antenna_degrees, body_degrees = distance
     seconds = max(
         head_degrees / SETTLE_HEAD_DEG_PER_S,
         head_mm / SETTLE_HEAD_MM_PER_S,
@@ -369,6 +388,21 @@ def _settle_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
     )
     seconds = float(np.clip(seconds, SETTLE_MIN_SECONDS, SETTLE_MAX_SECONDS))
     return max(seconds, body_degrees / BODY_TURN_DEG_PER_S)
+
+
+def _rest_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
+    """Return how long a quick return from ``pose`` to rest takes, or 0.0 when it is already there."""
+    distance = _distance_from_rest(pose, home_body_yaw)
+    if distance is None:
+        return 0.0
+    head_degrees, head_mm, antenna_degrees, body_degrees = distance
+    return max(
+        REST_MIN_SECONDS,
+        head_degrees / REST_HEAD_DEG_PER_S,
+        head_mm / REST_HEAD_MM_PER_S,
+        antenna_degrees / REST_ANTENNA_DEG_PER_S,
+        body_degrees / BODY_TURN_DEG_PER_S,
+    )
 
 
 class SettleMove(Move):  # type: ignore
@@ -382,7 +416,12 @@ class SettleMove(Move):  # type: ignore
         self._home_body_yaw = float(home_body_yaw)
         self._start_head_in_body = turn_about_vertical(self._start_head, -self._start_body_yaw)
         self._rest_head = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
-        self._duration = _settle_seconds(start, self._home_body_yaw)
+        self._duration = self._glide_seconds(start, self._home_body_yaw)
+
+    @staticmethod
+    def _glide_seconds(start: FullBodyPose, home_body_yaw: float) -> float:
+        """Return how long the glide from ``start`` takes, or 0.0 when it is already at rest."""
+        return _settle_seconds(start, home_body_yaw)
 
     @property
     def duration(self) -> float:
@@ -398,6 +437,19 @@ class SettleMove(Move):  # type: ignore
         )
         antennas = (1.0 - eased) * self._start_antennas + eased * np.asarray(REST_ANTENNAS)
         return head, antennas, body_yaw
+
+
+class RestMove(SettleMove):
+    """Return quickly from a held pose to rest facing the body's home direction, starting and stopping gently.
+
+    The idle return to rest, in place of the slow glide of breathing: after a look, an antenna pose, an emotion, or
+    an idle move cut short. Like the listening glide, it gives way to any other move.
+    """
+
+    @staticmethod
+    def _glide_seconds(start: FullBodyPose, home_body_yaw: float) -> float:
+        """Return how long the return from ``start`` takes, or 0.0 when it is already at rest."""
+        return _rest_seconds(start, home_body_yaw)
 
 
 def _face_following_allowed() -> bool:
@@ -435,8 +487,8 @@ class BodyGotoMove(PlannedMove):
     the head is carried round with the body, so it never takes the short way round across the back while the body
     goes the other way. A body turn (``sets_home``) makes where it ends the body's new home direction.
 
-    With ``hold_seconds``, the move then holds its end pose that long, so idle breathing does not take the head
-    straight back; a move queued behind it cuts the hold short.
+    With ``hold_seconds``, the move then holds its end pose that long, so the idle return to rest does not take
+    the head straight back; a move queued behind it cuts the hold short.
     """
 
     def __init__(
@@ -522,19 +574,25 @@ class AntennaMove(PlannedMove):
     """Move the antennas through ``keyframes`` and hold the last, keeping the head and body where they are.
 
     Each keyframe is (seconds to reach it from the one before, (right, left) in radians); every step eases in and
-    out, and takes longer if need be to keep its average speed within ``ANTENNA_RAD_PER_S`` (timed from where the
-    antennas are when the move starts). The head and body hold the pose last commanded, so face following, if on,
-    keeps the head.
+    out, and takes longer if need be to keep its average speed within ``rad_per_s`` (``ANTENNA_RAD_PER_S`` unless
+    given; timed from where the antennas are when the move starts). The head and body hold the pose last commanded,
+    so face following, if on, keeps the head.
     """
 
     drives_head: ClassVar[bool] = False
 
-    def __init__(self, keyframes: Sequence[tuple[float, Tuple[float, float]]], hold_seconds: float = 0.0) -> None:
+    def __init__(
+        self,
+        keyframes: Sequence[tuple[float, Tuple[float, float]]],
+        hold_seconds: float = 0.0,
+        rad_per_s: float = ANTENNA_RAD_PER_S,
+    ) -> None:
         """Plan the antenna motion; ``begin`` takes the head, body and starting antennas when it starts."""
         if not keyframes:
             raise ValueError("AntennaMove needs at least one keyframe")
         self.keyframes = [(max(1e-3, float(seconds)), (float(a[0]), float(a[1]))) for seconds, a in keyframes]
         self.hold_seconds = max(0.0, float(hold_seconds))
+        self.rad_per_s = float(rad_per_s)
         self._head = np.eye(4)
         self._body_yaw = 0.0
         self._points: list[tuple[float, NDArray[np.float64]]] = []
@@ -549,7 +607,7 @@ class AntennaMove(PlannedMove):
         self._points = [(0.0, previous)]
         for seconds, antennas in self.keyframes:
             target = np.asarray(antennas, dtype=np.float64)
-            at += max(seconds, float(np.max(np.abs(target - previous))) / ANTENNA_RAD_PER_S)
+            at += max(seconds, float(np.max(np.abs(target - previous))) / self.rad_per_s)
             self._points.append((at, target))
             previous = target
         self._motion_seconds = at
@@ -642,6 +700,150 @@ class HeadGestureMove(PlannedMove):
         return turn_about_vertical(head, self._body_yaw), self._antennas.copy(), self._body_yaw
 
 
+class IdleMove:
+    """A move the idle routine offers (``MovementManager.offer_idle_move``): it plays only while nothing else does.
+
+    ``started`` is set once the control loop plays it; ``finished`` once it is over, played through (``completed``),
+    cut short (any other move, listening, speaking or parking cuts it) or refused. Whichever comes first is final: a
+    move withdrawn before the loop takes it never plays, and one withdrawn while it plays is cut.
+    """
+
+    name: str = "idle"
+
+    def __init__(self) -> None:
+        """Start the move's lifecycle: neither started nor finished."""
+        self.started = threading.Event()
+        self.finished = threading.Event()
+        self.completed = False
+        self._lifecycle_lock = threading.Lock()
+
+    def _start(self) -> bool:
+        """Mark the move started, unless it is already over; return whether it may play."""
+        with self._lifecycle_lock:
+            if self.finished.is_set():
+                return False
+            self.started.set()
+            return True
+
+    def _retire(self, completed: bool = False) -> None:
+        """Mark the move over, played through or not; the first call wins."""
+        with self._lifecycle_lock:
+            if self.finished.is_set():
+                return
+            self.completed = completed
+            self.finished.set()
+
+    def withdraw(self) -> None:
+        """Give the move up: unless it is over already, it is over now, not completed (the loop cuts it if playing)."""
+        self._retire(False)
+
+    @property
+    def duration(self) -> float:
+        """Length of the move in seconds (the move class defines it)."""
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class GlancePose:
+    """One keyframe of a ``GlanceMove``, reached ``seconds`` after the one before, easing in and out.
+
+    ``head_in_body`` is relative to the body, ``body_offset`` (radians) relative to the body's home direction.
+    The same pose twice holds it.
+    """
+
+    seconds: float
+    head_in_body: NDArray[np.float64]
+    body_offset: float = 0.0
+    antennas: Tuple[float, float] = REST_ANTENNAS
+
+
+class GlanceMove(PlannedMove, IdleMove):
+    """An idle fidget: through ``poses`` (out, hold, maybe elsewhere and hold), then back to rest facing home.
+
+    One keyframed move rather than a move per pose: a queued move would cut a planned move's hold short. Each
+    keyframe eases in and out, and takes longer if need be to keep the body within ``BODY_TURN_DEG_PER_S`` on
+    average; the head is carried round with the body.
+    """
+
+    def __init__(self, name: str, poses: Sequence[GlancePose], back_seconds: float) -> None:
+        """Plan the fidget; ``begin`` resolves it from the pose last commanded and the body's home direction."""
+        IdleMove.__init__(self)
+        if not poses:
+            raise ValueError("GlanceMove needs at least one pose")
+        self.name = name
+        rest = GlancePose(back_seconds, np.eye(4))
+        self.poses = [*poses, rest]
+        self._points: list[tuple[float, NDArray[np.float64], NDArray[np.float64], float]] = []
+        self._duration = sum(max(1e-3, float(pose.seconds)) for pose in self.poses)
+
+    def begin(self, start: FullBodyPose, home_body_yaw: float) -> None:
+        """Resolve the keyframes' times and body yaws from the pose last commanded and the body's home direction."""
+        start_body_yaw = float(start[2])
+        self._points = [
+            (
+                0.0,
+                turn_about_vertical(start[0], -start_body_yaw),
+                np.asarray(start[1], dtype=np.float64),
+                start_body_yaw,
+            )
+        ]
+        at, previous_body_yaw = 0.0, start_body_yaw
+        for pose in self.poses:
+            body_yaw = float(np.clip(home_body_yaw + pose.body_offset, -SAFE_BODY_YAW, SAFE_BODY_YAW))
+            turn_degrees = abs(float(np.degrees(body_yaw - previous_body_yaw)))
+            at += max(1e-3, float(pose.seconds), turn_degrees / BODY_TURN_DEG_PER_S)
+            head = np.asarray(pose.head_in_body, dtype=np.float64)
+            self._points.append((at, head, np.asarray(pose.antennas, dtype=np.float64), body_yaw))
+            previous_body_yaw = body_yaw
+        self._duration = at
+
+    @property
+    def duration(self) -> float:
+        """Length of the fidget in seconds; final once it has begun."""
+        return self._duration
+
+    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+        """Evaluate the fidget at time t."""
+        if not self._points:
+            raise RuntimeError("GlanceMove evaluated before it began")
+        for (t0, head0, antennas0, body0), (t1, head1, antennas1, body1) in zip(self._points, self._points[1:]):
+            if t < t1:
+                eased = _minimum_jerk((t - t0) / (t1 - t0))
+                break
+        else:
+            _, head0, antennas0, body0 = self._points[-1]
+            head1, antennas1, body1, eased = head0, antennas0, body0, 1.0
+        body_yaw = (1.0 - eased) * body0 + eased * body1
+        head = turn_about_vertical(linear_pose_interpolation(head0, head1, eased), body_yaw)
+        return head, (1.0 - eased) * antennas0 + eased * antennas1, body_yaw
+
+
+class IdleTwitchMove(AntennaMove, IdleMove):
+    """An idle antenna twitch: the antennas flick through ``keyframes`` and back, the head and body held."""
+
+    def __init__(self, name: str, keyframes: Sequence[tuple[float, Tuple[float, float]]], rad_per_s: float) -> None:
+        """Plan the twitch; the last keyframe should be the rest antennas."""
+        AntennaMove.__init__(self, keyframes, rad_per_s=rad_per_s)
+        IdleMove.__init__(self)
+        self.name = name
+
+
+class IdleEmotionMove(EmotionQueueMove, IdleMove):
+    """A recorded emotion the idle routine plays (a bored move, the yawn), silent: the loop never plays its sound."""
+
+    def __init__(self, emotion_name: str, recorded_moves: RecordedMoves) -> None:
+        """Wrap the recorded emotion ``emotion_name``."""
+        EmotionQueueMove.__init__(self, emotion_name, recorded_moves)
+        IdleMove.__init__(self)
+        self.name = emotion_name
+
+    @property
+    def sound_path(self) -> str | None:
+        """Return the emotion's sound file, for the idle routine to play at a volume of its own, or None."""
+        path = self.emotion_move.sound_path
+        return None if path is None else str(path)
+
+
 def clone_full_body_pose(pose: FullBodyPose) -> FullBodyPose:
     """Create a deep copy of a full body pose tuple."""
     head, antennas, body_yaw = pose
@@ -698,8 +900,9 @@ class MovementManager:
     Responsibilities:
     - Own a real-time loop that samples the current primary move (if any) and calls
       `set_target` exactly once per tick.
-    - Start an idle `BreathingMove` after `idle_inactivity_delay` when not
-      listening and no moves are queued.
+    - After `idle_inactivity_delay` with nothing playing or queued, return a pose left away from rest to it
+      (`RestMove`) and hold it still, or breathe with `idle_mode` "breathing".
+    - Play the idle routine's moves while nothing else plays, and cut them for anything else.
     - Expose thread-safe APIs so other threads can enqueue moves or mark activity
       without touching internal state.
 
@@ -752,6 +955,8 @@ class MovementManager:
 
         # Configuration
         self.idle_inactivity_delay = 0.3  # seconds
+        # "routine" and "still" hold still at rest; "breathing" runs BreathingMove (see the module docstring).
+        self.idle_mode = config.IDLE_MODE
         self.target_frequency = CONTROL_LOOP_FREQUENCY_HZ
         self.target_period = 1.0 / self.target_frequency
 
@@ -767,6 +972,8 @@ class MovementManager:
         self._antenna_blend_duration = 0.4  # seconds to blend back after listening
         self._last_listening_blend_time = self._now()
         self._breathing_active = False  # true when breathing move is running or queued
+        # The assistant is speaking, recorded whether or not face following is on: idle moves wait for it to end.
+        self._speaking = False
         self._last_set_target_err = 0.0
         self._set_target_err_interval = 1.0  # seconds between error logs
         self._set_target_err_suppressed = 0
@@ -777,6 +984,7 @@ class MovementManager:
         self._shared_state_lock = threading.Lock()
         self._shared_last_activity_time = self.state.last_activity_time
         self._shared_is_listening = self._is_listening
+        self._shared_at_rest = False
         self._status_lock = threading.Lock()
         self._freq_stats = LoopFrequencyStats()
         self._freq_snapshot = LoopFrequencyStats()
@@ -906,9 +1114,20 @@ class MovementManager:
             self._command_queue.put(("queue_move", move))
 
     def play_gesture(self, move: Move) -> None:
-        """Play a speech gesture now, unless a move other than breathing is already playing or queued."""
+        """Play a speech gesture now, unless a move other than an idle or rest move is already playing or queued."""
         if not self._parking:
             self._command_queue.put(("play_gesture", move))
+
+    def offer_idle_move(self, move: IdleMove) -> None:
+        """Play an idle move now if the robot is idle, else retire it unplayed (see ``IdleMove``). Thread-safe.
+
+        Idle: nothing plays or waits in the queue, and the robot is neither listening, speaking, following a face
+        nor being parked, with the control loop running.
+        """
+        if self._parking or self._thread is None or not self._thread.is_alive():
+            move._retire(False)
+            return
+        self._command_queue.put(("offer_idle_move", move))
 
     def cancel_gesture(self) -> None:
         """Stop the speech gesture, playing or queued, and leave every other move alone."""
@@ -942,13 +1161,22 @@ class MovementManager:
 
         return self._now() - last_activity >= self.idle_inactivity_delay
 
+    def is_at_rest(self) -> bool:
+        """Return True while the robot holds its rest pose, facing the body's home, and would take an idle move.
+
+        False while anything plays or waits, and while the loop refuses idle moves (listening, speaking, face
+        following, parking), so the idle routine waits rather than offering moves bound to be refused.
+        """
+        with self._shared_state_lock:
+            return self._shared_at_rest
+
     def set_listening(self, listening: bool) -> None:
         """Enable or disable listening mode without touching shared state directly.
 
         While listening:
         - Antenna positions are frozen at the last commanded values.
         - Blending is reset so that upon unfreezing the antennas return smoothly.
-        - Idle breathing is suppressed.
+        - Idle moves are cut short, and no new one starts.
 
         Thread-safe: the change is posted to the worker command queue.
         """
@@ -967,9 +1195,9 @@ class MovementManager:
         self._command_queue.put(("set_head_tracking", enabled))
 
     def set_speaking(self, speaking: bool) -> None:
-        """Pause head tracking while the assistant speaks, resume it afterwards.
+        """Record that the assistant speaks; pause head tracking meanwhile, resume it afterwards.
 
-        On speaking, the current look-at pose is captured as an anchor so queued
+        Speaking cuts idle moves short. On speaking, the current look-at pose is captured as an anchor so queued
         moves stay on the user; when speaking stops the head is handed back to
         daemon tracking. Thread-safe: posted to the worker command queue.
         """
@@ -1007,13 +1235,29 @@ class MovementManager:
                 logger.warning("Ignored queue_move command with invalid payload: %s", payload)
         elif command == "play_gesture":
             if any(
-                move is not None and not isinstance(move, (BreathingMove, SettleMove))
+                move is not None and not isinstance(move, (BreathingMove, SettleMove, IdleMove))
                 for move in (self.state.current_move, *self.move_queue)
             ):
                 return
             self._gesture = payload
             self.move_queue.append(payload)
             self.state.update_activity()
+        elif command == "offer_idle_move":
+            if not isinstance(payload, IdleMove):
+                logger.warning("Ignored offer_idle_move command with invalid payload: %s", payload)
+                return
+            if (
+                self.state.current_move is not None
+                or self.move_queue
+                or self._is_listening
+                or self._speaking
+                or self.head_tracking_enabled
+                or self._parking
+            ):
+                payload._retire(False)
+            elif payload._start():
+                self._begin_move(payload, current_time)
+                logger.debug("Idle move %s, %.1f s", payload.name, payload.duration)
         elif command == "cancel_gesture":
             if self._gesture in self.move_queue:
                 self.move_queue.remove(self._gesture)
@@ -1028,6 +1272,7 @@ class MovementManager:
                 # A body turn cut off midway leaves the body facing where it stopped; other moves leave home alone.
                 self._body_home_yaw = float(np.clip(self._last_commanded_pose[2], -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
             self.move_queue.clear()
+            self._retire_move(self.state.current_move, completed=False)
             self.state.current_move = None
             self.state.move_start_time = None
             self._breathing_active = False
@@ -1075,6 +1320,7 @@ class MovementManager:
             self._tracking_deferred = False
             self._set_head_tracking_now(enabled)
         elif command == "set_speaking":
+            self._speaking = bool(payload)
             if not self._head_tracking:
                 return
             speaking = bool(payload)
@@ -1152,16 +1398,49 @@ class MovementManager:
 
     def _publish_shared_state(self) -> None:
         """Expose idle-related state for external threads."""
+        at_rest = (
+            self.state.current_move is None
+            and not self.move_queue
+            and not self._is_listening
+            and not self._speaking
+            and not self.head_tracking_enabled
+            and not self._parking
+            and _distance_from_rest(self._last_commanded_pose, self._body_home_yaw) is None
+        )
         with self._shared_state_lock:
             self._shared_last_activity_time = self.state.last_activity_time
             self._shared_is_listening = self._is_listening
+            self._shared_at_rest = at_rest
+
+    @staticmethod
+    def _retire_move(move: Move | None, completed: bool) -> None:
+        """Report an idle move over as it leaves the loop (see ``IdleMove``); other moves need nothing."""
+        if isinstance(move, IdleMove):
+            move._retire(completed)
+
+    def _begin_move(self, move: Move, current_time: float) -> None:
+        """Make ``move`` the current move from ``current_time``."""
+        self.state.current_move = move
+        self.state.move_start_time = current_time
+        if isinstance(move, PlannedMove):
+            # Planned from what the robot was last told, so it needs no blend in.
+            move.begin(clone_full_body_pose(self._last_commanded_pose), self._body_home_yaw)
+        if isinstance(move, BodyGotoMove) and move.sets_home:
+            self._body_home_yaw = float(np.clip(move.target_body_yaw, -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
+        if isinstance(move, (BreathingMove, SettleMove, PlannedMove)) or self.state.last_primary_pose is None:
+            self._blend = None
+        else:
+            self._blend = (move, clone_full_body_pose(self.state.last_primary_pose))
+        # Any real move cancels breathing mode flag
+        self._breathing_active = isinstance(move, BreathingMove)
 
     def _manage_move_queue(self, current_time: float) -> None:
         """Manage the primary move queue (sequential execution)."""
         current = self.state.current_move
         if (
             current is None
-            or (isinstance(current, SettleMove) and self.move_queue)
+            # A glide to rest, breathing or an idle move gives way to any other move.
+            or (isinstance(current, (SettleMove, BreathingMove, IdleMove)) and self.move_queue)
             or (
                 # A pose held after a look gives way to the next move.
                 isinstance(current, PlannedMove)
@@ -1174,6 +1453,9 @@ class MovementManager:
                 and current_time - self.state.move_start_time >= current.duration
             )
         ):
+            if current is not None:
+                elapsed = None if self.state.move_start_time is None else current_time - self.state.move_start_time
+                self._retire_move(current, completed=elapsed is not None and elapsed >= current.duration)
             self.state.current_move = None
             self.state.move_start_time = None
 
@@ -1188,23 +1470,55 @@ class MovementManager:
                     return
             if self.move_queue:
                 move = self.move_queue.popleft()
-                self.state.current_move = move
-                self.state.move_start_time = current_time
-                if isinstance(move, PlannedMove):
-                    # Planned from what the robot was last told, so it needs no blend in.
-                    move.begin(clone_full_body_pose(self._last_commanded_pose), self._body_home_yaw)
-                if isinstance(move, BodyGotoMove) and move.sets_home:
-                    self._body_home_yaw = float(np.clip(move.target_body_yaw, -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
-                if isinstance(move, (BreathingMove, SettleMove, PlannedMove)) or self.state.last_primary_pose is None:
-                    self._blend = None
-                else:
-                    self._blend = (move, clone_full_body_pose(self.state.last_primary_pose))
-                # Any real move cancels breathing mode flag
-                self._breathing_active = isinstance(self.state.current_move, BreathingMove)
-                logger.debug(f"Starting new move, duration: {self.state.current_move.duration}s")
+                self._begin_move(move, current_time)
+                logger.debug(f"Starting new move, duration: {move.duration}s")
+
+    def _manage_idle(self, current_time: float) -> None:
+        """Cut an idle move the robot must not make now, then hold still at rest, or breathe (``idle_mode``).
+
+        Listening, speaking, face following, parking or a withdrawal cut an idle move short, and a quick return to
+        rest replaces it (another move takes over in the queue instead). Otherwise, idle past
+        ``idle_inactivity_delay``, a pose left away from rest returns there quickly; at rest nothing plays, so every
+        tick sends the same target.
+        """
+        current = self.state.current_move
+        if isinstance(current, IdleMove) and (
+            self._is_listening
+            or self._speaking
+            or self.head_tracking_enabled
+            or self._parking
+            or current.finished.is_set()
+        ):
+            self._retire_move(current, completed=False)
+            self.state.current_move = None
+            self.state.move_start_time = None
+            logger.debug("Idle move %s cut short", current.name)
+            self._start_rest(current_time)
+            return
+        if self.idle_mode == "breathing":
+            self._manage_breathing(current_time)
+            return
+        # While the daemon aims the head at a face, the pose kept is the measured head, never at rest: a return
+        # from it would only fight the aim, and start again as soon as it ended.
+        aiming = self._head_tracking and self._track_anchor is None
+        if (
+            current is None
+            and not self.move_queue
+            and not self._is_listening
+            and not aiming
+            and current_time - self.state.last_activity_time >= self.idle_inactivity_delay
+        ):
+            self._start_rest(current_time)
+
+    def _start_rest(self, current_time: float) -> None:
+        """Return quickly to rest facing the body's home direction, unless the robot is there already."""
+        rest = RestMove(self._last_commanded_pose, self._body_home_yaw)
+        if rest.duration > 0:
+            self._begin_move(rest, current_time)
+            logger.debug("Returning to rest over %.2f s", rest.duration)
 
     def _manage_breathing(self, current_time: float) -> None:
-        """Manage automatic breathing when idle."""
+        """Manage automatic breathing when idle (``idle_mode`` "breathing")."""
         if (
             self.state.current_move is None
             and not self.move_queue
@@ -1240,12 +1554,6 @@ class MovementManager:
                 except Exception as e:
                     self._breathing_active = False
                     logger.error("Failed to start breathing: %s", e)
-
-        if isinstance(self.state.current_move, BreathingMove) and self.move_queue:
-            self.state.current_move = None
-            self.state.move_start_time = None
-            self._breathing_active = False
-            logger.debug("Stopping breathing due to new move activity")
 
         if self.state.current_move is not None and not isinstance(self.state.current_move, BreathingMove):
             self._breathing_active = False
@@ -1296,8 +1604,8 @@ class MovementManager:
         if self._track_anchor is not None:
             head_pose, antennas, body_yaw = primary_full_body_pose
             move = self.state.current_move
-            if move is None or isinstance(move, (BreathingMove, AntennaMove)):
-                # Idle breathing gives way too: the head stays on the user, so following resumes from there
+            if move is None or isinstance(move, (BreathingMove, RestMove, AntennaMove)):
+                # The idle return to rest gives way too: the head stays on the user, so following resumes from there
                 # instead of the daemon re-aiming fast and dragging the body after the head. An antenna move
                 # holds the head where it was when it began, which following has carried on from since.
                 head_pose = self._track_anchor.copy()
@@ -1329,7 +1637,7 @@ class MovementManager:
         """Advance queue state and idle behaviours for this tick."""
         self._manage_deferred_tracking()
         self._manage_move_queue(current_time)
-        self._manage_breathing(current_time)
+        self._manage_idle(current_time)
         self._manage_listening_settle(current_time)
 
     def _calculate_blended_antennas(self, target_antennas: Tuple[float, float]) -> Tuple[float, float]:
@@ -1498,6 +1806,7 @@ class MovementManager:
             time.sleep(0.1)
         # Started again after a stop (a nap): nothing left over from before plays.
         self.move_queue.clear()
+        self._retire_move(self.state.current_move, completed=False)
         self.state.current_move = None
         self.state.move_start_time = None
         self.state.last_activity_time = self._now()
@@ -1514,8 +1823,8 @@ class MovementManager:
     def _seed_from_robot(self) -> bool:
         """Start from the pose the robot holds, so a body left turned is not snapped to front on the first tick.
 
-        The body's home direction is where it faces, within ``BODY_HOME_LIMIT``; past that, breathing brings
-        it back inside at the usual speed. Returns False, changing nothing, if the robot reports no usable pose.
+        The body's home direction is where it faces, within ``BODY_HOME_LIMIT``; past that, the return to rest
+        brings it back inside at the usual speed. Returns False, changing nothing, if the robot reports no usable pose.
         """
         try:
             head = np.asarray(self.current_robot.get_current_head_pose(), dtype=np.float64)
@@ -1565,6 +1874,8 @@ class MovementManager:
             self._thread.join()
             self._thread = None
         logger.debug("Move worker stopped")
+        # The clear may not have run before the loop stopped: an idle move left playing is over all the same.
+        self._retire_move(self.state.current_move, completed=False)
 
         if self._head_tracking:
             try:
@@ -1618,10 +1929,12 @@ class MovementManager:
         antennas = pose_snapshot[1] if pose_snapshot else None
         body_yaw = pose_snapshot[2] if pose_snapshot else None
 
+        current = self.state.current_move
         return {
             "queue_size": len(self.move_queue),
             "is_listening": self._is_listening,
             "breathing_active": self._breathing_active,
+            "idle_move": current.name if isinstance(current, IdleMove) else None,
             "last_commanded_pose": {
                 "head": head_matrix,
                 "antennas": antennas,
@@ -1641,7 +1954,7 @@ class MovementManager:
         # 1) Poll external commands
         self._poll_signals(now)
 
-        # 2) Manage the primary move queue (start new move, end finished move, breathing)
+        # 2) Manage the primary move queue (start new move, end finished move, idle behaviour)
         self._update_primary_motion(now)
 
         # 3) Build the primary full-body pose for this tick

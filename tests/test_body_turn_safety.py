@@ -215,7 +215,7 @@ async def test_turns_queued_behind_a_move_add_up_and_run_smoothly() -> None:
 
 
 def test_clearing_mid_turn_keeps_where_the_turn_stopped() -> None:
-    """A turn cut off midway leaves the body there: breathing then holds it instead of finishing or undoing it."""
+    """A turn cut off midway leaves the body there: it rests facing there, neither finishing nor undoing it."""
     rig = Rig(FakeRobot(0.0))
     rig.manager.queue_body_turn(lambda _home: BODY_HOME_LIMIT)
     trace = rig.run(1.2)

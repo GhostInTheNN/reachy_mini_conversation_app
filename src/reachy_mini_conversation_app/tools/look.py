@@ -17,7 +17,7 @@ MAX_PITCH_DEG = 30.0
 MAX_ROLL_DEG = 25.0
 # Average speed of the look, in degrees per second; minimum jerk peaks at 1.875 times it.
 LOOK_DEG_PER_S = 40.0
-# How long the head stays posed before idle breathing brings it back to neutral; another move cuts it short.
+# How long the head stays posed before the idle return to rest brings it back; another move cuts it short.
 HOLD_SECONDS = 5.0
 
 

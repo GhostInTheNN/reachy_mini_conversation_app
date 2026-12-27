@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 import numpy as np
 import pytest
+from body_rig import Rig, FakeRobot
 
 from reachy_mini.utils import create_head_pose
 from reachy_mini.utils.interpolation import compose_world_offset
@@ -12,15 +13,21 @@ from reachy_mini_conversation_app.moves import (
     REST_ANTENNAS,
     SAFE_BODY_YAW,
     BODY_HOME_LIMIT,
+    REST_MIN_SECONDS,
     MOVE_BLEND_SECONDS,
     SETTLE_MAX_SECONDS,
     SETTLE_MIN_SECONDS,
     BODY_TURN_DEG_PER_S,
+    IdleMove,
+    RestMove,
+    GlanceMove,
+    GlancePose,
     SettleMove,
     BodyGotoMove,
     BreathingMove,
     MovementManager,
     LoopFrequencyStats,
+    head_yaw,
     turn_about_vertical,
     clone_full_body_pose,
 )
@@ -407,8 +414,8 @@ def test_listening_settle_keeps_the_body_turned() -> None:
     assert body_yaw == pytest.approx(1.0)
 
 
-def test_a_body_turn_sets_the_body_home_and_breathing_keeps_it() -> None:
-    """A body turn becomes the body's home when it starts: breathing afterwards holds the turn instead of undoing it."""
+def test_a_body_turn_sets_the_body_home_and_the_rest_keeps_it() -> None:
+    """A body turn becomes the body's home when it starts: the return to rest afterwards keeps the turn."""
     robot = MagicMock()
     robot.get_current_joint_positions.return_value = ([1.0, 0, 0, 0, 0, 0, 0], REST_ANTENNAS)
     robot.get_current_head_pose.return_value = _rest_facing(1.0)
@@ -424,14 +431,15 @@ def test_a_body_turn_sets_the_body_home_and_breathing_keeps_it() -> None:
     assert manager.body_home_yaw == pytest.approx(1.0)
     assert manager._get_primary_pose(start + turn.duration)[2] == pytest.approx(1.0)
 
-    manager._last_commanded_pose = (_rest_facing(1.0), REST_ANTENNAS, 1.0)
+    manager._last_commanded_pose = (turn_about_vertical(_tilted_pose(15.0)[0], 1.0), REST_ANTENNAS, 1.0)
     manager._manage_move_queue(start + turn.duration + 0.1)
     assert manager.state.current_move is None
-    manager._manage_breathing(start + turn.duration + 5.0)
-    breathing = manager.move_queue[0]
-    assert isinstance(breathing, BreathingMove)
-    assert breathing.body_yaw == pytest.approx(1.0)
-    assert breathing.evaluate(0.0)[2] == pytest.approx(1.0)
+    manager._manage_idle(start + turn.duration + 5.0)
+    rest = manager.state.current_move
+    assert isinstance(rest, RestMove)
+    head, _, body_yaw = rest.evaluate(rest.duration)
+    assert body_yaw == pytest.approx(1.0)
+    np.testing.assert_allclose(head, _rest_facing(1.0), atol=1e-9)
 
 
 def test_body_turns_plan_from_the_turns_queued_before_them() -> None:
@@ -519,3 +527,217 @@ def test_recorded_moves_play_facing_the_body_home() -> None:
     manager._track_anchor = anchor
     head, _, _ = manager._get_primary_pose(manager._now())
     np.testing.assert_allclose(head, compose_world_offset(anchor, emotion_head), atol=1e-9)
+
+
+# --- idle: stillness, the return to rest and idle moves -------------------------------------------------------------
+
+
+def test_the_robot_at_rest_sends_the_same_target_for_a_minute() -> None:
+    """Stillness: once back at rest, every tick commands exactly the same pose, so nothing creeps or shakes."""
+    rig = Rig(FakeRobot(0.0, head=create_head_pose(0, 0, 0, 5, 15, 20, degrees=True)))
+    rig.robot.antennas = (0.6, -0.6)
+    assert rig.manager._seed_from_robot()
+    rig.run(3.0)
+    assert np.degrees(abs(head_yaw(rig.robot.head))) < 1.0  # back at rest first
+    start = len(rig.robot.heads)
+    rig.run(60.0)
+    heads = rig.robot.heads[start:]
+    assert all(np.array_equal(head, heads[0]) for head in heads)
+    assert len(set(rig.robot.antenna_log[start:])) == 1
+    assert len(set(rig.robot.ik_bodies[start:])) == 1
+
+
+def test_breathing_mode_keeps_upstream_breathing() -> None:
+    """With idle_mode "breathing", the idle robot breathes: the head keeps moving."""
+    rig = Rig(FakeRobot(0.0))
+    rig.manager.idle_mode = "breathing"
+    rig.run(1.0)
+    assert isinstance(rig.manager.state.current_move, BreathingMove)
+    start = len(rig.robot.heads)
+    rig.run(5.0)
+    assert np.ptp([head[2, 3] for head in rig.robot.heads[start:]]) > 0.004
+
+
+def test_rest_returns_quickly_and_gently() -> None:
+    """The return to rest is much quicker than the listening glide, starts at the held pose and ends at rest."""
+    held = _tilted_pose(20.0, (1.2, -1.2))
+    rest, settle = RestMove(held), SettleMove(held)
+    assert REST_MIN_SECONDS <= rest.duration < settle.duration / 2
+    head, antennas, _ = rest.evaluate(0.0)
+    np.testing.assert_allclose(head, held[0], atol=1e-9)
+    np.testing.assert_allclose(antennas, (1.2, -1.2))
+    head, antennas, body_yaw = rest.evaluate(rest.duration)
+    np.testing.assert_allclose(head, np.eye(4), atol=1e-9)
+    np.testing.assert_allclose(antennas, REST_ANTENNAS)
+    assert body_yaw == 0.0
+    assert RestMove(_tilted_pose(0.0)).duration == 0.0
+    assert RestMove(_tilted_pose(2.0)).duration == REST_MIN_SECONDS
+
+
+def _glance(seconds: float = 0.5, hold: float = 1.0) -> GlanceMove:
+    head = create_head_pose(0, 0, 0, 0, 0, 25, degrees=True)
+    return GlanceMove("glance", [GlancePose(seconds, head), GlancePose(hold, head)], seconds)
+
+
+def _offer(manager: MovementManager, move: IdleMove, now: float) -> None:
+    """Offer as the loop sees it: the command, handled on its thread."""
+    manager._handle_command("offer_idle_move", move, now)
+
+
+def test_an_offered_idle_move_plays_through_and_says_so() -> None:
+    """Idle, an offered move starts at once from the pose last commanded, and ends completed, then the robot rests."""
+    manager = MovementManager(MagicMock())
+    now = manager._now()
+    glance = _glance()
+    _offer(manager, glance, now)
+    assert glance.started.is_set() and not glance.finished.is_set()
+    assert manager.state.current_move is glance
+    assert manager.get_status()["idle_move"] == "glance"
+    head, _, _ = manager._get_primary_pose(now + 0.5)
+    assert np.degrees(head_yaw(head)) == pytest.approx(25.0, abs=1e-6)
+
+    manager._update_primary_motion(now + glance.duration)
+    assert glance.finished.is_set() and glance.completed
+    assert manager.state.current_move is not glance
+    assert manager.get_status()["idle_move"] is None
+
+
+def test_an_idle_move_is_refused_without_a_running_loop() -> None:
+    """Offered with the movement loop stopped (a nap, shutdown), a move is over at once, never started."""
+    manager = MovementManager(MagicMock())
+    glance = _glance()
+    manager.offer_idle_move(glance)
+    assert glance.finished.is_set() and not glance.started.is_set() and not glance.completed
+    assert manager._command_queue.empty()
+
+
+@pytest.mark.parametrize("busy", ["playing", "queued", "listening", "speaking", "following", "parking"])
+def test_an_idle_move_is_refused_while_the_robot_is_busy(busy: str) -> None:
+    """Something else playing or waiting, listening, speaking, face following or parking: the move never plays."""
+    manager = MovementManager(MagicMock())
+    now = manager._now()
+    other = _FakeMove(np.eye(4))
+    if busy == "playing":
+        manager.state.current_move = other
+    elif busy == "queued":
+        manager.move_queue.append(other)
+    elif busy == "listening":
+        manager._handle_command("set_listening", True, now)
+    elif busy == "speaking":
+        manager._handle_command("set_speaking", True, now)  # recorded though face following is off
+    elif busy == "following":
+        manager._head_tracking = True
+    else:
+        manager._parking = True
+    glance = _glance()
+    _offer(manager, glance, now)
+    assert glance.finished.is_set() and not glance.started.is_set()
+    assert manager.state.current_move is not glance
+
+
+def test_an_idle_move_withdrawn_before_it_starts_never_plays() -> None:
+    """The routine gave up waiting: the loop does not start the move when the offer finally comes through."""
+    manager = MovementManager(MagicMock())
+    glance = _glance()
+    glance.withdraw()
+    _offer(manager, glance, manager._now())
+    assert not glance.started.is_set()
+    assert manager.state.current_move is None
+
+
+def test_an_idle_move_gives_way_to_any_other_move() -> None:
+    """A queued move or a speech gesture replaces an idle move at once; the idle move is over, not completed."""
+    manager = MovementManager(MagicMock())
+    now = manager._now()
+    for incoming in ("queue_move", "play_gesture"):
+        glance = _glance()
+        manager.state.current_move = None
+        _offer(manager, glance, now)
+        move = GotoQueueMove(target_head_pose=np.eye(4))
+        manager._handle_command(incoming, move, now + 0.3)
+        manager._update_primary_motion(now + 0.3)
+        assert manager.state.current_move is move
+        assert glance.finished.is_set() and not glance.completed
+
+
+@pytest.mark.parametrize("cut", ["listening", "speaking", "withdrawn"])
+def test_a_cut_idle_move_returns_quickly_to_rest(cut: str) -> None:
+    """Listening, speaking or a withdrawal cuts an idle move short; a quick return to rest takes over from there."""
+    manager = MovementManager(MagicMock())
+    now = manager._now()
+    glance = _glance()
+    _offer(manager, glance, now)
+    manager._last_commanded_pose = clone_full_body_pose(manager._get_primary_pose(now + 0.6))
+    if cut == "withdrawn":
+        glance.withdraw()
+    else:
+        manager._handle_command(f"set_{cut}", True, now + 0.6)
+    manager._update_primary_motion(now + 0.6)
+    rest = manager.state.current_move
+    assert type(rest) is RestMove
+    assert glance.finished.is_set() and not glance.completed
+    head, _, _ = manager._get_primary_pose(now + 0.6)
+    np.testing.assert_allclose(head, manager._last_commanded_pose[0], atol=1e-9)  # no jump
+    head, _, _ = manager._get_primary_pose(now + 0.6 + rest.duration)
+    np.testing.assert_allclose(head, np.eye(4), atol=1e-9)
+
+
+def test_stopping_the_loop_ends_an_idle_move_left_playing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The loop may stop before it handles the clear: the idle move it was playing is reported over all the same."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, list(REST_ANTENNAS))
+    manager = MovementManager(robot)
+    monkeypatch.setattr(manager, "working_loop", lambda: manager._stop_event.wait())
+    manager.start()
+    glance = _glance()
+    _offer(manager, glance, manager._now())
+    manager.stop(reset_to_neutral=False)
+    assert glance.finished.is_set() and not glance.completed
+
+
+def test_is_at_rest_once_nothing_plays_and_the_pose_is_rest() -> None:
+    """At rest means nothing playing or queued and the rest pose facing home, as of the loop's last tick."""
+    manager = MovementManager(MagicMock())
+    manager._last_commanded_pose = clone_full_body_pose(_tilted_pose(0.0))
+    manager._publish_shared_state()
+    assert manager.is_at_rest()
+    manager._last_commanded_pose = clone_full_body_pose(_tilted_pose(10.0))
+    manager._publish_shared_state()
+    assert not manager.is_at_rest()
+    manager._last_commanded_pose = clone_full_body_pose(_tilted_pose(0.0))
+    manager.state.current_move = _glance()
+    manager._publish_shared_state()
+    assert not manager.is_at_rest()
+
+
+@pytest.mark.parametrize("busy", ["listening", "speaking", "following", "parking"])
+def test_not_at_rest_while_idle_moves_would_be_refused(busy: str) -> None:
+    """At rest but listening, speaking, face following or parking: the idle routine waits instead of offering."""
+    manager = MovementManager(MagicMock())
+    now = manager._now()
+    manager._last_commanded_pose = clone_full_body_pose(_tilted_pose(0.0))
+    if busy == "listening":
+        manager._handle_command("set_listening", True, now)
+    elif busy == "speaking":
+        manager._handle_command("set_speaking", True, now)
+    elif busy == "following":
+        manager._head_tracking = True
+    else:
+        manager._parking = True
+    manager._publish_shared_state()
+    assert not manager.is_at_rest()
+
+
+def test_no_return_to_rest_while_the_head_aims_at_a_face() -> None:
+    """The daemon aims the head: the pose kept is the measured head, and no return to rest fights the aim."""
+    manager = MovementManager(MagicMock())
+    now = manager._now()
+    manager._head_tracking = True
+    manager._last_commanded_pose = clone_full_body_pose(_tilted_pose(10.0))
+    manager.state.last_activity_time = now - 60.0
+    manager._manage_idle(now)
+    assert manager.state.current_move is None
+    manager._head_tracking = False
+    manager._manage_idle(now)
+    assert isinstance(manager.state.current_move, RestMove)
