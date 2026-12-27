@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 
 import reachy_mini_conversation_app.gestures as gestures_mod
-import reachy_mini_conversation_app.conversation_handler as conv_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 from reachy_mini_conversation_app.config import config, get_default_voice, refresh_runtime_config_from_env
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
@@ -444,24 +443,33 @@ async def test_partial_transcription_resets_on_new_item_id(monkeypatch: Any) -> 
     assert handler.input_transcript_chunks_by_item.deltas == ["new", " fragment"]
 
 
-@pytest.mark.asyncio
-async def test_emit_skips_idle_signal_while_response_active(monkeypatch: Any) -> None:
-    """Idle tools should not trigger while a response is still active."""
-    movement_manager = MagicMock()
-    movement_manager.is_idle.return_value = True
-    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=movement_manager)
-    handler = HuggingFaceRealtimeHandler(deps)
-    handler.last_activity_time = time.monotonic() - (handler.IDLE_BEHAVIOR_THRESHOLD_S + 10.0)
+def test_response_active_follows_the_response() -> None:
+    """A response counts as active from its creation until it is done, for the idle routine."""
+    handler = _plain_handler()
+    handler._response_done_event.set()
+    assert handler.response_active() is False
     handler._response_done_event.clear()
+    assert handler.response_active() is True
 
-    send_idle_signal = AsyncMock()
-    monkeypatch.setattr(handler, "send_idle_signal", send_idle_signal)
-    monkeypatch.setattr(conv_mod, "wait_for_item", AsyncMock(return_value=None))
 
-    result = await handler.emit()
+@pytest.mark.asyncio
+async def test_local_speech_is_recorded_for_the_idle_routine() -> None:
+    """Speech heard by local detection counts as listening and records when it was heard; silence does not."""
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
+    detector = MagicMock()
+    detector.process.return_value = False
+    handler._local_vad = detector
+    await handler.receive((16000, np.zeros(512, dtype=np.int16)))
+    assert handler.last_local_speech_at is None
+    assert handler.listening() is False
 
-    assert result is None
-    send_idle_signal.assert_not_awaited()
+    detector.process.return_value = True
+    before = time.monotonic()
+    await handler.receive((16000, np.zeros(512, dtype=np.int16)))
+    assert handler.last_local_speech_at is not None and handler.last_local_speech_at >= before
+    assert handler.listening() is True
+    handler._reset_listening()
+    assert handler.listening() is False
 
 
 @pytest.mark.asyncio
@@ -2182,42 +2190,6 @@ async def test_emit_debounced_partial_skips_stale_snapshot() -> None:
     assert handler.output_queue.empty()
 
 
-@pytest.mark.asyncio
-async def test_emit_runs_idle_behavior_when_due(monkeypatch: Any) -> None:
-    """Emit runs the idle behavior once the idle thresholds are exceeded and the robot is idle."""
-    handler = _plain_handler()
-    handler.last_activity_time = time.monotonic() - (handler.IDLE_BEHAVIOR_THRESHOLD_S + 10.0)
-    handler.last_idle_behavior_time = handler.last_activity_time
-    handler.deps.movement_manager.is_idle.return_value = True
-    handler._response_done_event.set()
-    send_idle_signal = AsyncMock()
-    monkeypatch.setattr(handler, "send_idle_signal", send_idle_signal)
-    monkeypatch.setattr(conv_mod, "wait_for_item", AsyncMock(return_value=None))
-
-    before = time.monotonic()
-    await handler.emit()
-
-    send_idle_signal.assert_awaited_once()
-    assert handler.last_idle_behavior_time >= before
-
-
-@pytest.mark.asyncio
-async def test_emit_keeps_idle_timer_when_idle_behavior_fails(monkeypatch: Any) -> None:
-    """A failing idle behavior returns None and does not advance the idle-behavior timer."""
-    handler = _plain_handler()
-    handler.last_activity_time = time.monotonic() - (handler.IDLE_BEHAVIOR_THRESHOLD_S + 10.0)
-    handler.last_idle_behavior_time = handler.last_activity_time
-    handler.deps.movement_manager.is_idle.return_value = True
-    handler._response_done_event.set()
-    monkeypatch.setattr(handler, "send_idle_signal", AsyncMock(side_effect=RuntimeError("closed")))
-
-    previous = handler.last_idle_behavior_time
-    result = await handler.emit()
-
-    assert result is None
-    assert handler.last_idle_behavior_time == previous
-
-
 def test_mark_activity_swallows_observer_errors() -> None:
     """The activity observer is notified, and a raising observer is ignored."""
     handler = _plain_handler()
@@ -2231,33 +2203,6 @@ def test_mark_activity_swallows_observer_errors() -> None:
 
     handler.set_activity_observer(_raise)
     handler._mark_activity("later")  # must not raise
-
-
-@pytest.mark.asyncio
-async def test_send_idle_signal_noop_without_connection(monkeypatch: Any) -> None:
-    """No idle tool runs when there is no active connection."""
-    handler = _plain_handler()
-    handler.connection = None
-    start_idle = AsyncMock()
-    monkeypatch.setattr(conv_mod, "start_idle_tool_call", start_idle)
-
-    await handler.send_idle_signal(200.0)
-
-    start_idle.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_send_idle_signal_dispatches_idle_tool(monkeypatch: Any) -> None:
-    """With an active connection the locally selected idle tool is dispatched."""
-    handler = _plain_handler()
-    handler.connection = _FakeConnection()
-    monkeypatch.setattr(conv_mod, "get_tool_specs", lambda: [{"name": "dance"}])
-    start_idle = AsyncMock()
-    monkeypatch.setattr(conv_mod, "start_idle_tool_call", start_idle)
-
-    await handler.send_idle_signal(200.0)
-
-    start_idle.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -3189,21 +3134,3 @@ async def test_a_typed_turn_that_fails_after_its_caller_left_is_logged(caplog: A
     loop.set_exception_handler(None)
     assert "Sending a typed turn failed: RuntimeError: socket closed" in caplog.text
     assert unretrieved == []
-
-
-@pytest.mark.asyncio
-async def test_no_idle_behavior_while_napping(monkeypatch: Any) -> None:
-    """A napping robot makes no idle moves, however long it has been quiet."""
-    handler = _plain_handler()
-    handler.last_activity_time = time.monotonic() - (handler.IDLE_BEHAVIOR_THRESHOLD_S + 10.0)
-    handler.last_idle_behavior_time = handler.last_activity_time
-    handler.deps.movement_manager.is_idle.return_value = True
-    handler._response_done_event.set()
-    _napping(handler, began_at=time.monotonic())
-    send_idle_signal = AsyncMock()
-    monkeypatch.setattr(handler, "send_idle_signal", send_idle_signal)
-    monkeypatch.setattr(conv_mod, "wait_for_item", AsyncMock(return_value=None))
-
-    await handler.emit()
-
-    send_idle_signal.assert_not_awaited()

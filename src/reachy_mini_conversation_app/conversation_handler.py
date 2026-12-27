@@ -3,15 +3,14 @@ import time
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from typing import ClassVar, TypeAlias, TypedDict
+from typing import TypeAlias, TypedDict
 from collections.abc import Callable
 
 import numpy as np
 from numpy.typing import NDArray
 
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, AsyncStreamHandler, wait_for_item
-from reachy_mini_conversation_app.idle_policy import start_idle_tool_call
-from reachy_mini_conversation_app.tools.core_tools import ToolDependencies, get_tool_specs
+from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.tools.background_tool_manager import BackgroundToolManager
 
 
@@ -39,22 +38,21 @@ class VADStatus(TypedDict):
 
 
 class ConversationHandler(AsyncStreamHandler, ABC):
-    """Shared app handler contract and idle behavior for realtime conversation backends."""
-
-    IDLE_BEHAVIOR_THRESHOLD_S: ClassVar[float] = 180.0
+    """Shared app handler contract and activity tracking for realtime conversation backends."""
 
     deps: ToolDependencies
     tool_manager: BackgroundToolManager
     output_queue: asyncio.Queue[QueueItem]
     last_activity_time: float
-    last_idle_behavior_time: float
+    # When local speech detection last heard the user (time.monotonic()), or None.
+    last_local_speech_at: float | None = None
     _activity_observer: Callable[[str], None] | None = None
     _transcript_observer: Callable[[str, str, bool], None] | None = None
     _latency_observer: Callable[[dict[str, int | str | None]], None] | None = None
     _vad_observer: Callable[[VADStatus], None] | None = None
 
     def __init__(self) -> None:
-        """Initialize the stream handler and shared idle/activity tracking."""
+        """Initialize the stream handler and shared activity tracking."""
         super().__init__()
         self.paced_playback = False
         self.playback_gain = 1.0
@@ -65,7 +63,6 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         self.playback_ready = asyncio.Event()
         self.playback_ready.set()
         self.last_activity_time = time.monotonic()
-        self.last_idle_behavior_time = self.last_activity_time
 
     def set_activity_observer(self, observer: Callable[[str], None] | None) -> None:
         """Attach or detach an activity observer. Pass None to clear."""
@@ -101,7 +98,7 @@ class ConversationHandler(AsyncStreamHandler, ABC):
                 logger.debug("latency observer raised (ignored)", exc_info=True)
 
     def _mark_activity(self, reason: str) -> None:
-        """Record non-idle conversation activity for the idle timer."""
+        """Record conversation activity, for the idle routine and the inactivity timeout."""
         self.last_activity_time = time.monotonic()
         logger.debug("last activity time updated to %s (%s)", self.last_activity_time, reason)
         if self._activity_observer is not None:
@@ -110,45 +107,17 @@ class ConversationHandler(AsyncStreamHandler, ABC):
             except Exception:
                 logger.debug("activity observer raised (ignored)", exc_info=True)
 
-    def _idle_behavior_ready(self) -> bool:
-        """Return whether idle behavior may run now. Backends can add guards."""
-        return True
+    def response_active(self) -> bool:
+        """Return True while the model is producing a response. Backends override it."""
+        return False
+
+    def listening(self) -> bool:
+        """Return True while the user is heard speaking. Backends override it."""
+        return False
 
     async def emit(self) -> HandlerOutput:
-        """Emit the next queued output, triggering local idle behavior when due."""
-        now = time.monotonic()
-        idle_duration = now - self.last_activity_time
-        idle_behavior_duration = now - self.last_idle_behavior_time
-        if (
-            idle_duration > self.IDLE_BEHAVIOR_THRESHOLD_S
-            and idle_behavior_duration > self.IDLE_BEHAVIOR_THRESHOLD_S
-            and self._idle_behavior_ready()
-            and not (self.deps.nap is not None and self.deps.nap.napping)
-            and self.deps.movement_manager.is_idle()
-        ):
-            try:
-                await self.send_idle_signal(idle_duration)
-            except Exception as e:
-                logger.warning("Idle tool skipped (connection closed?): %s", e)
-                return None
-            self.last_idle_behavior_time = now
-        handler_output = await wait_for_item(self.output_queue)
-        return handler_output
-
-    async def send_idle_signal(self, idle_duration: float) -> None:
-        """Run a locally selected idle tool without sending an idle turn to the model."""
-        if not self._is_connected():
-            logger.debug("No active session; cannot run idle tool")
-            return
-
-        available_tool_names = {spec["name"] for spec in get_tool_specs()}
-        await start_idle_tool_call(
-            deps=self.deps,
-            tool_manager=self.tool_manager,
-            output_queue=self.output_queue,
-            available_tool_names=available_tool_names,
-            idle_duration=idle_duration,
-        )
+        """Emit the next queued output."""
+        return await wait_for_item(self.output_queue)
 
     async def finish_speaking(self, timeout: float = FINISH_SPEAKING_TIMEOUT_S) -> None:
         """Return once the assistant audio already produced has played out, or after ``timeout``."""

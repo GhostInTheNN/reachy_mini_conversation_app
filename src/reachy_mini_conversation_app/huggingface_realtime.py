@@ -699,9 +699,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Return whether the realtime connection is open."""
         return self.connection is not None
 
-    def _idle_behavior_ready(self) -> bool:
-        """Hold idle behavior while a model response is still active."""
-        return self._response_done_event.is_set()
+    def response_active(self) -> bool:
+        """Return True while a model response is still active."""
+        return not self._response_done_event.is_set()
+
+    def listening(self) -> bool:
+        """Return True while local or server speech detection hears the user."""
+        return self._movement_listening
 
     async def _cancel_partial_transcript_task(self) -> None:
         if self.partial_transcript_task and not self.partial_transcript_task.done():
@@ -2193,6 +2197,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._set_listening(local=local_speech)
             if local_speech:
                 self._voice_at = received_at
+                self.last_local_speech_at = received_at
             if self.paced_playback and self._local_vad is not None and not self._playback_interrupted:
                 # Only duck: stopping waits for server VAD, so loud background speech cannot drop the turn.
                 self.playback_gain = 0.25 if detect_barge_in and self._local_vad.barge_in_candidate else 1.0
