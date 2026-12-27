@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import Mapping, Callable, Coroutine
 
 import numpy as np
+from numpy.typing import NDArray
 
 from reachy_mini import ReachyMini
 from reachy_mini.io.jsonrpc import JsonRpcError
@@ -128,6 +129,7 @@ LEGACY_STARTUP_ENV_NAMES = (
 BACKEND_RETRY_DELAY_SECONDS = 5.0
 CONVERSATION_HISTORY_LIMIT = 200  # events, about 100 exchanges
 PLAYBACK_LEAD_SECONDS = 0.1  # paced chunks reach the SDK this far ahead of their slot
+EFFECT_PUSH_TIMEOUT_S = 2.0  # how long a sound effect waits for the stream loop to take it
 
 
 class LocalStream:
@@ -331,23 +333,61 @@ class LocalStream:
         speaking = handler.playback_pending_frames > 0 or time.monotonic() < handler.playback_until
         return speaking or handler.response_active() or handler.listening()
 
+    def timers_running(self) -> bool:
+        """Return True while a kitchen timer runs: the robot should not doze off before it rings."""
+        board = self._tool_deps.timers if self._tool_deps is not None else None
+        return board is not None and bool(board.running())
+
+    def set_speech_wobble(self, enabled: bool) -> None:
+        """Turn the SDK's speech wobble on or off (off while the robot yawns: the yawn moves the head itself)."""
+        try:
+            if enabled:
+                self._robot.enable_wobbling()
+            else:
+                self._robot.disable_wobbling()
+        except Exception as e:
+            logger.warning("Could not turn the speech wobble %s: %s", "on" if enabled else "off", e)
+
     def play_effect(self, path: str, gain: float) -> float:
         """Play the sound file at ``path`` at ``gain`` through the speaker; return how long it plays, in seconds.
 
         Decoded here and pushed like the assistant's voice, so its volume is the app's own: the SDK plays a file
-        only at the speaker's volume. A sound that cannot be decoded is not played (0.0), never at full volume.
+        only at the speaker's volume. It goes through the stream loop, which keeps the playback clock, so speech
+        queued after it and the echo check know the robot is making a sound. Not played (0.0) while the
+        conversation is busy, or when it cannot be decoded or pushed; never at full volume.
         """
-        sample_rate = self._robot.media.get_output_audio_samplerate()
         try:
+            sample_rate = self._robot.media.get_output_audio_samplerate()
             samples = decode_sound_file(path, sample_rate)
+            if samples.size == 0:
+                return 0.0
+            samples = np.clip(samples * float(np.clip(gain, 0.0, 1.0)), -1.0, 1.0).astype(np.float32)
+            loop = self._asyncio_loop
+            if loop is None or not loop.is_running():
+                logger.warning("Not playing %s: the conversation is not running", path)
+                return 0.0
+            future = asyncio.run_coroutine_threadsafe(self._push_effect(samples, sample_rate), loop)
+            try:
+                return future.result(timeout=EFFECT_PUSH_TIMEOUT_S)
+            except TimeoutError:
+                future.cancel()  # it has no await: it either ran whole or never will
+                logger.warning("Not playing %s: the stream loop did not answer in time", path)
+                return 0.0
         except Exception as e:
-            logger.warning("Could not decode %s; not playing it: %s", path, e)
+            logger.warning("Could not play %s: %s", path, e)
             return 0.0
-        if samples.size == 0:
+
+    async def _push_effect(self, samples: NDArray[np.float32], sample_rate: int) -> float:
+        """Push a sound effect on the stream loop and advance the playback clock past it; 0.0 if busy."""
+        handler = self.handler
+        if self.conversation_busy() or not handler.playback_ready.is_set():
+            logger.info("Not playing a sound effect: the conversation is busy")
             return 0.0
-        samples = np.clip(samples * float(np.clip(gain, 0.0, 1.0)), -1.0, 1.0).astype(np.float32)
         self._robot.media.push_audio_sample(samples)
-        return float(samples.size / sample_rate)
+        seconds = float(samples.size / sample_rate)
+        self._playback_clock = max(self._playback_clock, time.monotonic()) + seconds
+        handler.playback_until = self._playback_clock + 0.1
+        return seconds
 
     def _backend_connected(self) -> bool:
         """Return whether the active handler currently has a realtime connection."""

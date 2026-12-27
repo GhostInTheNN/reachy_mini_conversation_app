@@ -2194,30 +2194,116 @@ def test_the_conversation_is_busy_while_speaking_responding_or_listening(busy: s
     assert stream.conversation_busy()
 
 
-def test_an_effect_plays_scaled_and_never_louder_than_it_was(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A sound effect is decoded, scaled by its gain and pushed like speech; its length comes back."""
+@pytest.fixture
+def effect_stream(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[LocalStream, MagicMock, list[np.ndarray]]]:
+    """Yield a stream with its loop running on a thread, a quiet conversation and half a second of sound."""
     pushed: list[np.ndarray] = []
     media = SimpleNamespace(get_output_audio_samplerate=lambda: 16000, push_audio_sample=pushed.append)
-    stream = LocalStream(MagicMock(), SimpleNamespace(media=media))
+    stream, handler, _app = _signal_stream()
+    stream._robot = SimpleNamespace(media=media)
+    handler.playback_ready = asyncio.Event()
+    handler.playback_ready.set()
     monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: np.full(8000, 0.5, dtype=np.float32))
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    stream._asyncio_loop = loop  # type: ignore[assignment]
+    try:
+        yield stream, handler, pushed
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(2.0)
+        loop.close()
 
+
+def test_an_effect_plays_scaled_and_never_louder_than_it_was(
+    effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]],
+) -> None:
+    """A sound effect is decoded, scaled by its gain and pushed like speech; its length comes back."""
+    stream, handler, pushed = effect_stream
     assert stream.play_effect("/sounds/yawn.ogg", 0.3) == pytest.approx(0.5)
     assert len(pushed) == 1
     assert pushed[0].dtype == np.float32
     np.testing.assert_allclose(pushed[0], 0.15)
+    handler.playback_until = 0.0
+    stream._playback_clock = 0.0
     stream.play_effect("/sounds/yawn.ogg", 4.0)
     np.testing.assert_allclose(pushed[1], 0.5)  # a gain above 1 is taken as 1
 
 
-def test_an_effect_that_cannot_be_decoded_is_not_played(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_effect_counts_as_playback(effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]]) -> None:
+    """The playback clock runs past the effect: speech queued after it, and the echo check, know it plays."""
+    stream, handler, _pushed = effect_stream
+    before = time.monotonic()
+    stream.play_effect("/sounds/yawn.ogg", 0.3)
+    assert stream._playback_clock >= before + 0.5
+    assert handler.playback_until == pytest.approx(stream._playback_clock + 0.1)
+    assert stream.conversation_busy()
+
+
+@pytest.mark.parametrize("busy", ["speaking", "response", "listening"])
+def test_no_effect_while_the_conversation_is_busy(
+    effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]], busy: str
+) -> None:
+    """The robot speaks, a response is under way or the user is heard: the effect is not played."""
+    stream, handler, pushed = effect_stream
+    if busy == "speaking":
+        handler.playback_until = time.monotonic() + 5.0
+    elif busy == "response":
+        handler.response_active.return_value = True
+    else:
+        handler.listening.return_value = True
+    assert stream.play_effect("/sounds/yawn.ogg", 0.3) == 0.0
+    assert pushed == []
+
+
+def test_an_effect_that_cannot_be_decoded_is_not_played(
+    effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Decoding failed: nothing is pushed (never the file at full volume), and it plays for no time."""
-    media = SimpleNamespace(get_output_audio_samplerate=lambda: 16000, push_audio_sample=MagicMock())
-    stream = LocalStream(MagicMock(), SimpleNamespace(media=media))
+    stream, _handler, pushed = effect_stream
 
     def fail(path: str, rate: int) -> np.ndarray:
         raise RuntimeError("no decoder")
 
     monkeypatch.setattr(console_mod, "decode_sound_file", fail)
-
     assert stream.play_effect("/sounds/yawn.ogg", 0.3) == 0.0
-    media.push_audio_sample.assert_not_called()
+    assert pushed == []
+
+
+@pytest.mark.parametrize("failing", ["sample rate", "push", "no loop"])
+def test_an_effect_that_cannot_reach_the_speaker_is_not_played(
+    effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]], failing: str
+) -> None:
+    """No audio (the simulator), media closing, or no stream loop: a warning and 0.0, never an exception."""
+    stream, _handler, _pushed = effect_stream
+
+    def broken(*_args: Any) -> Any:
+        raise RuntimeError("audio closed")
+
+    if failing == "sample rate":
+        stream._robot.media.get_output_audio_samplerate = broken
+    elif failing == "push":
+        stream._robot.media.push_audio_sample = broken
+    else:
+        stream._asyncio_loop = None
+    assert stream.play_effect("/sounds/yawn.ogg", 0.3) == 0.0
+
+
+def test_timers_and_the_speech_wobble_for_the_idle_routine() -> None:
+    """A running timer is reported; the wobble switches through the robot, a failure only logged."""
+    timers = MagicMock()
+    timers.running.return_value = True
+    robot = MagicMock()
+    deps = ToolDependencies(reachy_mini=robot, movement_manager=MagicMock(), timers=timers)
+    stream = LocalStream(MagicMock(), robot, tool_deps=deps)
+    assert stream.timers_running()
+    timers.running.return_value = False
+    assert not stream.timers_running()
+    assert not LocalStream(MagicMock(), robot).timers_running()
+    stream.set_speech_wobble(False)
+    stream.set_speech_wobble(True)
+    robot.disable_wobbling.assert_called_once()
+    robot.enable_wobbling.assert_called_once()
+    robot.enable_wobbling.side_effect = RuntimeError("gone")
+    stream.set_speech_wobble(True)  # logged, not raised
