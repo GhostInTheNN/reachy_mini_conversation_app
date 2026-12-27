@@ -1493,6 +1493,9 @@ class MovementManager:
             self.state.current_move = None
             self.state.move_start_time = None
             logger.debug("Idle move %s cut short", current.name)
+            # The quick return to rest, not the slow listening settle, even as the user starts to talk: slow
+            # motion makes the head shake on this robot (stick-slip in its joints), which is louder than a quick
+            # move of under a second.
             self._start_rest(current_time)
             return
         if self.idle_mode == "breathing":
