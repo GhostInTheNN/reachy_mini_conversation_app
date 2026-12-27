@@ -2257,6 +2257,23 @@ def test_no_effect_while_the_conversation_is_busy(
     assert pushed == []
 
 
+def test_an_effect_given_up_on_is_never_pushed_late(
+    effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stream loop stalls past the wait: the effect is reported unplayed, and it stays unplayed once the loop runs."""
+    stream, _handler, pushed = effect_stream
+    monkeypatch.setattr(console_mod, "EFFECT_PUSH_TIMEOUT_S", 0.05)
+    loop = stream._asyncio_loop
+    assert loop is not None
+    loop.call_soon_threadsafe(time.sleep, 0.3)  # the loop is busy elsewhere
+    assert stream.play_effect("/sounds/yawn.ogg", 0.3) == 0.0
+    done = threading.Event()
+    time.sleep(0.4)
+    loop.call_soon_threadsafe(done.set)
+    assert done.wait(2.0)
+    assert pushed == []
+
+
 def test_an_effect_that_cannot_be_decoded_is_not_played(
     effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

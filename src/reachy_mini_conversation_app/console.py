@@ -366,19 +366,28 @@ class LocalStream:
             if loop is None or not loop.is_running():
                 logger.warning("Not playing %s: the conversation is not running", path)
                 return 0.0
-            future = asyncio.run_coroutine_threadsafe(self._push_effect(samples, sample_rate), loop)
+            # Cancelling the future does not stop a coroutine the loop has already scheduled, so a stalled loop
+            # could still push the sound after we report it unplayed (no mic hold, wobble back on, nap going
+            # down). The flag makes a late run push nothing.
+            abandoned = threading.Event()
+            future = asyncio.run_coroutine_threadsafe(self._push_effect(samples, sample_rate, abandoned), loop)
             try:
                 return future.result(timeout=EFFECT_PUSH_TIMEOUT_S)
             except TimeoutError:
-                future.cancel()  # it has no await: it either ran whole or never will
+                abandoned.set()
+                future.cancel()
                 logger.warning("Not playing %s: the stream loop did not answer in time", path)
                 return 0.0
         except Exception as e:
             logger.warning("Could not play %s: %s", path, e)
             return 0.0
 
-    async def _push_effect(self, samples: NDArray[np.float32], sample_rate: int) -> float:
+    async def _push_effect(
+        self, samples: NDArray[np.float32], sample_rate: int, abandoned: threading.Event | None = None
+    ) -> float:
         """Push a sound effect on the stream loop and advance the playback clock past it; 0.0 if busy."""
+        if abandoned is not None and abandoned.is_set():
+            return 0.0  # the caller gave up waiting and already treats the sound as not played
         handler = self.handler
         if self.conversation_busy() or not handler.playback_ready.is_set():
             logger.info("Not playing a sound effect: the conversation is busy")
