@@ -1,7 +1,7 @@
 """Napping: the robot lies down in its sleep pose while the app keeps running and listening.
 
-A nap parks the body at front (the usual safe turn), stops the movement loop, so nothing moves it (no breathing,
-idle moves, gestures or emotions), runs the SDK's sleep move and turns the motors off: it rests limp at the sleep
+A nap parks the body at front (the usual safe turn), stops the movement loop, so nothing moves it (no idle moves,
+gestures or emotions), runs the SDK's sleep move and turns the motors off: it rests limp at the sleep
 pose, as the daemon does. Waking turns the motors back on (the daemon holds the pose it finds), brings a body pushed
 round while limp back to front gently, runs the SDK's wake-up move, then starts the movement loop again from the pose
 the robot reports, so nothing snaps.
@@ -79,6 +79,7 @@ class NapController:
         # The microphone input gate: shut while a move plays, and until its sound has played out.
         self._moving = False
         self._mic_held_until = 0.0
+        self._mic_hold_lock = threading.Lock()
         self._follow_face_on_wake = False
 
     @property
@@ -106,6 +107,14 @@ class NapController:
         """Return True while the sleep or wake move, or its sound, plays: the microphone input is dropped."""
         return self._moving or time.monotonic() < self._mic_held_until
 
+    def hold_mic_for(self, seconds: float) -> None:
+        """Hold the microphone input shut for ``seconds`` from now, then a tail for the echo: a sound the robot plays.
+
+        Thread-safe; a hold already longer is kept.
+        """
+        with self._mic_hold_lock:
+            self._mic_held_until = max(self._mic_held_until, time.monotonic() + max(0.0, seconds) + MIC_TAIL_S)
+
     @contextmanager
     def _holding_mic(self, sound_outlasts_move_s: float) -> Iterator[None]:
         """Hold the microphone shut for a move, and after it until its sound has played, plus a tail."""
@@ -113,7 +122,7 @@ class NapController:
         try:
             yield
         finally:
-            self._mic_held_until = time.monotonic() + max(0.0, sound_outlasts_move_s) + MIC_TAIL_S
+            self.hold_mic_for(sound_outlasts_move_s)
             self._moving = False
 
     def lying_down(self) -> bool:
@@ -180,7 +189,7 @@ class NapController:
                 except Exception as e:
                     error = f"the sleep move failed: {type(e).__name__}: {e}"
                     # The head may be partway down: get up at the SDK's pace before the loop takes over, or
-                    # breathing would pull it up in a second.
+                    # its return to rest would pull it up in a second.
                     try:
                         with self._holding_mic(_WAKE_UP_SOUND_S - _WAKE_UP_MOVE_AFTER_SOUND_S):
                             self._robot.wake_up()
@@ -221,7 +230,7 @@ class NapController:
                     with self._holding_mic(_WAKE_UP_SOUND_S - _WAKE_UP_MOVE_AFTER_SOUND_S):
                         self._get_up()
                 except Exception as e:
-                    # The robot is still down: starting the loop now would pull it up at breathing speed.
+                    # The robot is still down: starting the loop now would pull it up with its return to rest.
                     logger.error("The wake-up move failed; still napping: %s", e)
                     return {"error": f"could not wake up: {type(e).__name__}: {e}"}
             resumed = self._resume()

@@ -91,7 +91,7 @@ def test_a_nap_parks_a_turned_body_then_sleeps_and_waking_starts_from_the_measur
         assert manager.body_home_yaw == pytest.approx(0.0, abs=1e-6)
         after = robot.heads[asleep_ticks:]
         steps = [float(np.abs(b[:3, :3] - a[:3, :3]).max()) for a, b in zip(after, after[1:])]
-        assert max(steps) < 0.02  # no jump in the head: breathing eases in from where it is
+        assert max(steps) < 0.02  # no jump in the head: the return to rest eases in from where it is
         assert_safe_bodies(robot.ik_bodies[asleep_ticks:], REAL_TICK_STEP)
         assert all(abs(head_yaw(head)) < np.deg2rad(10.0) for head in after)
     finally:
@@ -329,7 +329,7 @@ def test_a_body_that_cannot_park_skips_the_sleep_move_and_keeps_moving() -> None
 
 
 def test_a_failed_wake_up_move_keeps_napping_without_starting_the_loop() -> None:
-    """The loop would pull a robot still down in the sleep pose up at breathing speed: it stays stopped."""
+    """The loop would pull a robot still down in the sleep pose up with its return to rest: it stays stopped."""
     robot = MagicMock()
     robot.wake_up.side_effect = RuntimeError("busy")
     manager = MagicMock()
@@ -344,7 +344,7 @@ def test_a_failed_wake_up_move_keeps_napping_without_starting_the_loop() -> None
 
 
 def test_a_failed_sleep_move_gets_up_at_the_sdk_pace_before_the_loop_restarts() -> None:
-    """The head may be partway down: the SDK's wake-up move lifts it before breathing would, quickly."""
+    """The head may be partway down: the SDK's wake-up move lifts it before the return to rest would, quickly."""
     robot = MagicMock()
     robot.goto_sleep.side_effect = RuntimeError("timeout")
     manager = MagicMock()
@@ -361,7 +361,7 @@ def test_a_failed_sleep_move_gets_up_at_the_sdk_pace_before_the_loop_restarts() 
 
 
 def test_a_failed_sleep_move_that_cannot_get_up_stays_down_until_woken() -> None:
-    """If the wake-up move fails too, the loop stays stopped rather than pull the head up at breathing speed."""
+    """If the wake-up move fails too, the loop stays stopped rather than pull the head up with its return to rest."""
     robot = MagicMock()
     robot.goto_sleep.side_effect = RuntimeError("timeout")
     robot.wake_up.side_effect = RuntimeError("timeout")
@@ -651,3 +651,15 @@ def test_the_descriptions_tell_a_nap_from_a_shutdown() -> None:
     """A plain 'go to sleep' is a nap; shutting down is go_to_sleep."""
     assert "go to sleep" in Nap.description and "go_to_sleep" in Nap.description
     assert "nap instead" in GoToSleep.description and "power off" in GoToSleep.description
+
+
+def test_holding_the_mic_for_a_sound_keeps_the_longest_hold() -> None:
+    """A sound the robot plays (the yawn) holds the mic for its length plus the tail; a shorter hold keeps it."""
+    nap = NapController(FakeRobot(0.0), MagicMock())
+    assert not nap.mic_held
+    nap.hold_mic_for(5.0)
+    assert nap.mic_held
+    until = nap._mic_held_until
+    assert until == pytest.approx(time.monotonic() + 5.0 + napping.MIC_TAIL_S, abs=0.1)
+    nap.hold_mic_for(1.0)
+    assert nap._mic_held_until == until
