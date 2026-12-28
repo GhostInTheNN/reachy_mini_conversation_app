@@ -214,3 +214,13 @@ def test_playback_prebuffer_follows_environment(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("PLAYBACK_PREBUFFER_S", "0")
     config.refresh_runtime_config_from_env()
     assert config.config.PLAYBACK_PREBUFFER_S == 0.0
+
+
+def test_later_replies_have_a_shorter_prebuffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replies after the session's first are held for 0.6 s by default; 0 turns that off."""
+    monkeypatch.delenv("PLAYBACK_PREBUFFER_LATER_S", raising=False)
+    config.refresh_runtime_config_from_env()
+    assert config.config.PLAYBACK_PREBUFFER_LATER_S == 0.6
+    monkeypatch.setenv("PLAYBACK_PREBUFFER_LATER_S", "0")
+    config.refresh_runtime_config_from_env()
+    assert config.config.PLAYBACK_PREBUFFER_LATER_S == 0.0

@@ -452,8 +452,10 @@ class Config:
     FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
     # Seconds the startup greeting waits once playback is ready, for start-up to settle (see LocalStream).
     STARTUP_GREETING_DELAY_S = _env_float("STARTUP_GREETING_DELAY_S", 5.0)
-    # Seconds of a reply's audio held back before it starts playing (a jitter buffer; 0 turns it off).
+    # Seconds of a reply's audio held back before it starts playing (a jitter buffer; 0 turns it off): the
+    # session's first reply, often streamed slower than real time, then every later one.
     PLAYBACK_PREBUFFER_S = _env_float("PLAYBACK_PREBUFFER_S", 1.0)
+    PLAYBACK_PREBUFFER_LATER_S = _env_float("PLAYBACK_PREBUFFER_LATER_S", 0.6)
     # Idle behaviour (see IDLE_MODES and idle_routine.py); read at startup.
     IDLE_MODE = _env_idle_mode()
     IDLE_FIDGET_MIN_S = _env_at_least("IDLE_FIDGET_MIN_S", 30.0, IDLE_MIN_INTERVAL_S)
@@ -594,6 +596,7 @@ def refresh_runtime_config_from_env() -> None:
     config.FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
     config.STARTUP_GREETING_DELAY_S = _env_float("STARTUP_GREETING_DELAY_S", 5.0)
     config.PLAYBACK_PREBUFFER_S = _env_float("PLAYBACK_PREBUFFER_S", 1.0)
+    config.PLAYBACK_PREBUFFER_LATER_S = _env_float("PLAYBACK_PREBUFFER_LATER_S", 0.6)
     config.IDLE_MODE = _env_idle_mode()
     config.IDLE_FIDGET_MIN_S = _env_at_least("IDLE_FIDGET_MIN_S", 30.0, IDLE_MIN_INTERVAL_S)
     config.IDLE_FIDGET_MAX_S = _env_float("IDLE_FIDGET_MAX_S", 180.0)

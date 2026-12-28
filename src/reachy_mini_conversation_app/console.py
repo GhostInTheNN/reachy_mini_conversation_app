@@ -1380,6 +1380,7 @@ class LocalStream:
         # Skip empty audio frames
         if audio_data.size == 0:
             return
+        queued_frame = audio_data  # as the handler queued it, before reshaping
 
         # Reshape if needed
         if audio_data.ndim == 2:
@@ -1411,6 +1412,8 @@ class LocalStream:
                     break
                 chunk = audio_frame[offset : offset + chunk_samples] * handler.playback_gain
                 self._robot.media.push_audio_sample(chunk)
+                if offset == 0:
+                    handler.audio_frame_played(queued_frame)
                 self._emit_level("assistant", chunk)
                 self._playback_clock += chunk.size / sample_rate
                 handler.playback_until = self._playback_clock + 0.1
@@ -1420,6 +1423,7 @@ class LocalStream:
             if handler is not self.handler or playback_epoch != handler.playback_epoch:
                 return
             self._robot.media.push_audio_sample(audio_frame)
+            handler.audio_frame_played(queued_frame)
             self._emit_level("assistant", audio_frame)
             # Frames arrive faster than they play and the SDK queues them back to back.
             self._playback_clock = max(self._playback_clock, time.monotonic()) + audio_frame.size / sample_rate

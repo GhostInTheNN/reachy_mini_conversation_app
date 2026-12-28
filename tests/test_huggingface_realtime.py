@@ -2522,6 +2522,7 @@ def _gesture_handler(monkeypatch: Any, events: Any) -> tuple[HuggingFaceRealtime
     monkeypatch.setattr(hf_mod.config, "GESTURES_LEVEL", "when_sure")
     # Gesture timing on its own: the jitter buffer's delay is tested apart.
     monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_S", 0.0)
+    monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_LATER_S", 0.0)
     handler = _session_handler(monkeypatch, events)
     handler._clear_queue = AsyncMock()
     move = SimpleNamespace(duration=2.0, emotion_name="success1")
@@ -3346,6 +3347,7 @@ def _queued_seconds(handler: HuggingFaceRealtimeHandler) -> float:
 
 async def _buffer_session(monkeypatch: Any) -> tuple[HuggingFaceRealtimeHandler, _ScriptedConn, "asyncio.Task[None]"]:
     monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_S", 1.0)
+    monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_LATER_S", 0.6)
     handler, conn, task = await _scripted_session(monkeypatch, lambda n, _kw: [])
     return handler, conn, task
 
@@ -3452,13 +3454,102 @@ async def test_playback_running_dry_mid_reply_buffers_again_briefly(monkeypatch:
     await _end_session(conn, task)
 
 
+def _queued_sizes(handler: HuggingFaceRealtimeHandler) -> list[int]:
+    return [item[1].size for item in handler.output_queue._queue if isinstance(item, tuple)]
+
+
 @pytest.mark.asyncio
-async def test_a_reply_gesture_waits_for_its_held_audio(monkeypatch: Any) -> None:
-    """A sentence's gesture is delayed by the wait its audio will have in the jitter buffer."""
-    monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_S", 1.0)
+async def test_the_first_reply_is_held_for_a_second_and_later_ones_for_less(monkeypatch: Any) -> None:
+    """The session's first reply waits for 1.0 s of audio; later replies for 0.6 s, still past a short sentence."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_audio(0.6, "r1"))
+    await asyncio.sleep(0.03)
+    assert _queued_seconds(handler) == 0.0
+    conn.push(_audio(0.4, "r1"))
+    await _until(lambda: _queued_seconds(handler) == pytest.approx(1.0))
+    conn.push(_FakeEvent("response.output_audio.done", response_id="r1"))
+    _drain(handler)
+
+    conn.push(_audio(0.5, "r2"))  # "Hello." then a pause: still held
+    await asyncio.sleep(0.03)
+    assert _queued_seconds(handler) == 0.0
+    conn.push(_audio(0.1, "r2"))
+    await _until(lambda: _queued_seconds(handler) == pytest.approx(0.6))
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_during_the_prebuffer_leaves_nothing_counted(monkeypatch: Any) -> None:
+    """The user speaks while the reply is held: its frames are uncounted, even with no flush to clear them."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    handler._clear_queue = AsyncMock()  # flushes nothing
+    conn.push(_FakeEvent("response.created", response=SimpleNamespace(id="r1", metadata=None)), _audio(0.4))
+    await _until(lambda: handler.playback_pending_frames == 1)
+    conn.push(_FakeEvent("input_audio_buffer.speech_started", item_id="u1"))
+    await _until(lambda: not handler._holding)
+    assert handler.playback_pending_frames == 0
+    assert handler.playback_frame_epochs == {}
+    await _end_session(conn, task)
+    assert _queued_seconds(handler) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_session_ending_with_held_audio_plays_it(monkeypatch: Any) -> None:
+    """The connection closes while a reply is held: what came still plays, as it would have unbuffered."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_audio(0.4))
+    await _until(lambda: handler._holding)
+    await _end_session(conn, task)
+    assert _queued_seconds(handler) == pytest.approx(0.4)
+    assert handler.playback_pending_frames == 1
+
+
+@pytest.mark.asyncio
+async def test_overlapping_replies_keep_their_order(monkeypatch: Any) -> None:
+    """A reply whose audio starts while another's is held joins it, after it; its own audio is held from then on."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_audio(0.4, "r1"), _audio(0.2, "r2"))
+    await asyncio.sleep(0.03)
+    assert _queued_seconds(handler) == 0.0
+    conn.push(_FakeEvent("response.output_audio.done", response_id="r1"))
+    await _until(lambda: _queued_sizes(handler) == [6400, 3200])  # r1, then r2
+    conn.push(_audio(0.2, "r2"))
+    await asyncio.sleep(0.03)
+    assert _queued_sizes(handler) == [6400, 3200]  # r2 is a later reply: held for its own 0.6 s
+    await _end_session(conn, task)
+    assert _queued_sizes(handler) == [6400, 3200, 3200]
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_gesture_starts_with_its_held_audio(monkeypatch: Any) -> None:
+    """On a fast stream each sentence's gesture is scheduled at the release, as far in as its sentence's audio."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    played: list[tuple[str, float]] = []
+    monkeypatch.setattr(handler, "_play_gesture", lambda text, kind, delay=0.0: played.append((text, delay)))
+    conn.push(
+        _FakeEvent("response.created", response=SimpleNamespace(id="r1", metadata=None)),
+        _FakeEvent("response.output_audio_transcript.delta", response_id="r1", delta="Hi there."),
+        _audio(0.5),
+        _FakeEvent("response.output_audio_transcript.delta", delta="How are you?"),  # no response_id needed
+    )
+    await asyncio.sleep(0.03)
+    assert played == []  # held with their audio
+    conn.push(_audio(0.5))
+    await _until(lambda: len(played) == 2)
+    assert played[0] == ("Hi there.", pytest.approx(0.0, abs=0.01))
+    assert played[1] == ("How are you?", pytest.approx(0.5, abs=0.01))
+    await _end_session(conn, task)
+
+
+def test_the_first_audio_reaching_the_speaker_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """The latency the user hears: from the reply's creation to its first audio pushed to the speaker."""
     handler = _plain_handler()
-    assert handler._hold_remaining_s("r1") == pytest.approx(1.0)  # its audio has not begun: all of it
-    handler._buffered_response_id = "r1"
-    assert handler._hold_remaining_s("r1") == 0.0  # released, playing
-    monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_S", 0.0)
-    assert handler._hold_remaining_s("r2") == 0.0  # no jitter buffer
+    first, later = np.zeros(4, dtype=np.int16), np.zeros(4, dtype=np.int16)
+    handler._first_frame_id = id(first)
+    handler._response_created_mono = time.monotonic() - 0.25
+    with caplog.at_level(logging.INFO, logger=hf_mod.__name__):
+        handler.audio_frame_played(later)
+        handler.audio_frame_played(first)
+        handler.audio_frame_played(first)
+    lines = [r.getMessage() for r in caplog.records if "first audio played" in r.getMessage()]
+    assert len(lines) == 1 and int(lines[0].split()[5]) >= 250

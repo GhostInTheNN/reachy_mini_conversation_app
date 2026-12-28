@@ -94,12 +94,14 @@ _NAP_WAKE_TIMEOUT_S: Final[float] = 8.0
 _SAY_WAKE_TIMEOUT_S: Final[float] = 4.0
 # Jitter buffer for reply audio. The server can stream a reply's audio slower than real time (a session's first
 # reply), or pause between sentences (a short first sentence, then the next one's generation): played as it came,
-# it cut in and out. So a reply's audio is held until config.PLAYBACK_PREBUFFER_S of it has arrived, its audio is
-# done, or it has waited _PREBUFFER_MAX_WAIT_S since its first delta. The added latency is the time that much
+# it cut in and out. So a reply's audio is held until config.PLAYBACK_PREBUFFER_S of it has arrived (the session's
+# first reply; config.PLAYBACK_PREBUFFER_LATER_S for later ones, still more than a short first sentence), its audio
+# is done, or it has waited _PREBUFFER_MAX_WAIT_S since its first delta. The added latency is the time that much
 # audio takes to arrive: next to nothing for a stream well ahead of real time, up to the cap for a slow one. If
 # playback runs dry mid-reply, the next audio is held again until _REBUFFER_S has arrived (or _REBUFFER_MAX_WAIT_S),
 # so it resumes smoothly rather than chunk by chunk. Only reply audio: local sound effects play at once.
 _PREBUFFER_MAX_WAIT_S: Final[float] = 2.5
+_PLAYBACK_TAIL_S: Final[float] = 0.1  # the stream sets playback_until this long past the end of its audio
 _REBUFFER_S: Final[float] = 0.3
 _REBUFFER_MAX_WAIT_S: Final[float] = 1.0
 # The startup greeting waits at most this long for start-up to settle (LocalStream's greeting gate), then greets.
@@ -423,6 +425,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._holding = False
         self._hold_timer: asyncio.TimerHandle | None = None
         self._buffered_response_id: str | None = None
+        # Replies buffered this session (the first gets the longer prebuffer), whether the latest response's audio
+        # has yet to begin, and gestures waiting for their sentence's held audio: (text, seconds into the held audio).
+        self._replies_buffered = 0
+        self._audio_awaited = False
+        self._gestures_awaiting_audio: list[tuple[str, float]] = []
+        # The latest reply's first frame, until it reaches the speaker, and when that reply was created.
+        self._first_frame_id: int | None = None
+        self._timed_response_id: str | None = None
+        self._response_created_mono: float | None = None
         self._tool_call_response_id: str | None = None
         # When each recent user item's speech started (time.monotonic()), by item id.
         self._speech_started_at: dict[str, float] = {}
@@ -528,6 +539,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
 
     def _cancel_gesture(self) -> None:
+        self._gestures_awaiting_audio.clear()
         self._gesture_epoch += 1
         if self._gesture_task is not None:
             self._gesture_task.cancel()
@@ -649,7 +661,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         held_seconds, self._held_seconds = self._held_seconds, 0.0
         self._holding = False
         if self._held_epoch != self.playback_epoch:
+            for frame in held:
+                self.playback_frame_epochs.pop(id(frame), None)
             return  # flushed: the frames' count was cleared with it
+        # What already plays ahead of the held audio (the reply's earlier part, or a previous reply).
+        ahead = max(0.0, self.playback_until - _PLAYBACK_TAIL_S - time.monotonic())
         if held:
             # The held audio starts playing now, not when it arrived: the estimates made on arrival move with it.
             self._reply_audio_ends_at = max(self._reply_audio_ends_at, time.monotonic() + held_seconds)
@@ -661,26 +677,36 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 )
         for frame in held:
             self.output_queue.put_nowait((self.SAMPLE_RATE, frame))
+        self._play_gestures_awaiting_audio(ahead)
 
-    def _hold_remaining_s(self, response_id: str | None) -> float:
-        """Return about how long ``response_id``'s audio still waits in the jitter buffer before it plays.
-
-        As if the rest of the target arrives in real time, capped by the timer; a reply whose audio has not begun
-        yet will wait for all of the prebuffer.
-        """
-        prebuffer_s = config.PLAYBACK_PREBUFFER_S
-        if prebuffer_s > 0 and response_id is not None and response_id != self._buffered_response_id:
-            return min(prebuffer_s, _PREBUFFER_MAX_WAIT_S)
-        timer = self._hold_timer
-        if not self._holding or timer is None:
-            return 0.0
-        until_timer = timer.when() - asyncio.get_running_loop().time()
-        return max(0.0, min(self._held_target_s - self._held_seconds, until_timer))
+    def _play_gestures_awaiting_audio(self, ahead: float = 0.0) -> None:
+        """Schedule the gestures whose sentences' audio was held: each with its sentence, now that it plays."""
+        waiting, self._gestures_awaiting_audio = self._gestures_awaiting_audio, []
+        for text, offset in waiting:
+            self._play_gesture(text, "say", delay=ahead + offset)
 
     def _drop_held_audio(self) -> None:
-        """Forget held audio (an interruption); the flush that follows clears its count."""
+        """Forget held audio (an interruption), uncounting it: no flush may follow to clear the count."""
+        if self._held_epoch == self.playback_epoch:
+            self.playback_pending_frames = max(0, self.playback_pending_frames - len(self._held_audio))
         self._held_epoch = -1
+        self._gestures_awaiting_audio.clear()
         self._release_held_audio()
+
+    def _next_prebuffer_s(self) -> float:
+        """Return how much of the next reply's audio to hold: more for the session's first reply."""
+        return config.PLAYBACK_PREBUFFER_S if self._replies_buffered == 0 else config.PLAYBACK_PREBUFFER_LATER_S
+
+    def audio_frame_played(self, frame: object) -> None:
+        """Log when the reply's first audio reaches the speaker: the latency the user hears."""
+        if self._first_frame_id is None or id(frame) != self._first_frame_id:
+            return
+        self._first_frame_id = None
+        created = self._response_created_mono
+        if created is not None:
+            logger.info(
+                "Turn latency: first audio played %.0f ms after response.created", (time.monotonic() - created) * 1000
+            )
 
     def _playback_ran_dry(self) -> bool:
         """Return True if everything sent to playback has played: the reply's audio fell behind."""
@@ -1982,6 +2008,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                     if event.type == "response.created":
                         self._active_response_id = event.response.id
+                        self._response_created_mono = time.monotonic()
+                        self._audio_awaited = True
                         self._playback_interrupted = False
                         self._mark_activity("response_created")
                         self.deps.movement_manager.set_speaking(True)
@@ -2008,6 +2036,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             self._active_response_id = None
                         if event.response.id == self._buffered_response_id:
                             self._release_held_audio()  # in case its audio.done never came
+                        self._play_gestures_awaiting_audio()  # none should be left; never lose one
                         # Doesn't mean the audio is done playing
                         # Resume tracking for responses that emit no audio (text-only / tool-only).
                         self.deps.movement_manager.set_speaking(False)
@@ -2093,14 +2122,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         if event.response_id in (*self._discarded_response_ids, self._tool_call_response_id):
                             continue
                         # The backend sends each sentence's text right before its audio, so the
-                        # gesture is held until the audio queued ahead of it has played.
-                        # Audio held in the jitter buffer starts later: so does its gesture.
-                        self._play_gesture(
-                            event.delta,
-                            "say",
-                            delay=max(0.0, self._reply_audio_ends_at - time.monotonic())
-                            + self._hold_remaining_s(getattr(event, "response_id", None)),
-                        )
+                        # gesture is held until the audio queued ahead of it has played. Audio held in the
+                        # jitter buffer (or about to be: the reply's audio has not begun) plays from its
+                        # release: the gesture is scheduled then, as far into the held audio as its sentence.
+                        if self._holding or (self._audio_awaited and self._next_prebuffer_s() > 0):
+                            self._gestures_awaiting_audio.append((event.delta, self._held_seconds))
+                        else:
+                            self._play_gesture(
+                                event.delta, "say", delay=max(0.0, self._reply_audio_ends_at - time.monotonic())
+                            )
 
                     # Handle assistant transcription
                     if event.type == "response.output_audio_transcript.done":
@@ -2137,16 +2167,24 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._reply_audio_ends_at = (
                             max(time.monotonic(), self._reply_audio_ends_at) + decoded_pcm.size / self.SAMPLE_RATE
                         )
-                        prebuffer_s = config.PLAYBACK_PREBUFFER_S
                         if self._holding and self._held_epoch != self.playback_epoch:
                             self._release_held_audio()  # flushed since: drops what was held before the flush
-                        if prebuffer_s > 0 and not self._holding:
-                            if event.response_id != self._buffered_response_id:
+                        if event.response_id != self._timed_response_id:
+                            # A new reply's first frame: timed to the speaker.
+                            self._timed_response_id = event.response_id
+                            self._first_frame_id = id(decoded_pcm)
+                            self._audio_awaited = False
+                        if event.response_id != self._buffered_response_id:
+                            # A new reply may be held; one that starts while another is held joins it, in order.
+                            if not self._holding:
                                 self._buffered_response_id = event.response_id
-                                self._hold_audio(prebuffer_s, _PREBUFFER_MAX_WAIT_S)
-                            elif self._playback_ran_dry():
-                                logger.debug("Reply audio ran dry; buffering %.1f s before resuming", _REBUFFER_S)
-                                self._hold_audio(min(_REBUFFER_S, prebuffer_s), _REBUFFER_MAX_WAIT_S)
+                                prebuffer_s = self._next_prebuffer_s()
+                                self._replies_buffered += 1
+                                if prebuffer_s > 0:
+                                    self._hold_audio(prebuffer_s, _PREBUFFER_MAX_WAIT_S)
+                        elif not self._holding and self._next_prebuffer_s() > 0 and self._playback_ran_dry():
+                            logger.debug("Reply audio ran dry; buffering %.1f s before resuming", _REBUFFER_S)
+                            self._hold_audio(_REBUFFER_S, _REBUFFER_MAX_WAIT_S)
                         self.playback_frame_epochs[id(decoded_pcm)] = self.playback_epoch
                         # Counted while held too: the reply is under way, and a flush clears the count.
                         self.playback_pending_frames += 1
@@ -2277,6 +2315,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._audio_response_id = None
                 self._release_held_audio()  # what came plays, as it would have unbuffered
                 self._buffered_response_id = None
+                self._replies_buffered = 0  # the next session's first reply gets the longer prebuffer
+                self._audio_awaited = False
                 greeting_task, self._greeting_task = self._greeting_task, None
                 if greeting_task is not None:
                     greeting_task.cancel()  # the next session greets, if this one did not

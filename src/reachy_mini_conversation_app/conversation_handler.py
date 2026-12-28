@@ -118,6 +118,12 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         """Return True while the user is heard speaking. Backends override it."""
         return False
 
+    def audio_frame_played(self, frame: object) -> None:
+        """Note that the stream has started pushing ``frame`` (an output_queue frame) to the speaker.
+
+        Called on the stream loop. Backends that measure latency override it.
+        """
+
     def mic_closed(self) -> None:
         """Forget hearing the user: the microphone stopped reaching the handler (muted, gated or held).
 
