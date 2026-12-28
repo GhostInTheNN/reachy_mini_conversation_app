@@ -15,14 +15,11 @@ from reachy_mini_conversation_app.moves import (
     BODY_HOME_LIMIT,
     REST_MIN_SECONDS,
     MOVE_BLEND_SECONDS,
-    SETTLE_MAX_SECONDS,
-    SETTLE_MIN_SECONDS,
     BODY_TURN_DEG_PER_S,
     IdleMove,
     RestMove,
     GlanceMove,
     GlancePose,
-    SettleMove,
     BodyGotoMove,
     BreathingMove,
     MovementManager,
@@ -268,11 +265,11 @@ def _tilted_pose(pitch_degrees: float, antennas: tuple[float, float] = REST_ANTE
     return (create_head_pose(0, 0, 0, 0, pitch_degrees, 0, degrees=True), antennas, 0.0)
 
 
-def test_settle_glides_to_rest_gently_in_a_time_that_grows_with_distance() -> None:
-    """The glide starts at the held pose, ends at rest with no jolt, and takes longer the further it has to go."""
-    small, large = SettleMove(_tilted_pose(12.0)), SettleMove(_tilted_pose(24.0, (2.4, -2.4)))
+def test_rest_returns_gently_in_a_time_that_grows_with_distance() -> None:
+    """The return starts at the held pose, ends at rest with no jolt, and takes longer the further it has to go."""
+    small, large = RestMove(_tilted_pose(12.0)), RestMove(_tilted_pose(24.0, (2.4, -2.4)))
 
-    assert SETTLE_MIN_SECONDS <= small.duration < large.duration <= SETTLE_MAX_SECONDS
+    assert REST_MIN_SECONDS <= small.duration < large.duration
     head, antennas, body_yaw = large.evaluate(0.0)
     np.testing.assert_allclose(head, _tilted_pose(24.0)[0], atol=1e-9)
     np.testing.assert_allclose(antennas, (2.4, -2.4))
@@ -283,11 +280,15 @@ def test_settle_glides_to_rest_gently_in_a_time_that_grows_with_distance() -> No
     # Minimum jerk: nearly still just after starting and just before arriving.
     early = large.evaluate(0.02 * large.duration)[1]
     assert abs(early[0] - 2.4) < 0.01 * abs(2.4 - REST_ANTENNAS[0])
-    assert SettleMove(_tilted_pose(0.0)).duration == 0.0
+    assert RestMove(_tilted_pose(0.0)).duration == 0.0
 
 
-def test_listening_settles_a_held_pose_back_to_rest() -> None:
-    """A gesture cut off by the user speaking glides back to rest, antennas included, instead of freezing mid-move."""
+def test_listening_returns_a_held_pose_quickly_to_rest() -> None:
+    """A pose left by a move the user talked over returns to rest, antennas included, as quickly as when idle.
+
+    Slow motion makes the head shake on this robot, so there is no slower glide while listening: a 30° look comes
+    back in under a second.
+    """
     manager = MovementManager(MagicMock())
     now = manager._now()
     manager._last_commanded_pose = clone_full_body_pose(_tilted_pose(20.0, (1.5, -1.5)))
@@ -295,7 +296,10 @@ def test_listening_settles_a_held_pose_back_to_rest() -> None:
 
     manager._update_primary_motion(now)
     settle = manager.state.current_move
-    assert isinstance(settle, SettleMove)
+    assert type(settle) is RestMove
+    assert settle.duration == RestMove(manager._last_commanded_pose).duration
+    look = (create_head_pose(0, 0, 0, 0, 0, 30, degrees=True), REST_ANTENNAS, 0.0)
+    assert RestMove(look).duration < 1.0
 
     # Halfway: the head is between the held tilt and level, and the antennas follow the glide despite listening.
     head, antennas, _ = manager._get_primary_pose(now + settle.duration / 2)
@@ -313,19 +317,18 @@ def test_listening_settles_a_held_pose_back_to_rest() -> None:
     assert manager._calculate_blended_antennas((0.7, -0.7)) == pytest.approx(REST_ANTENNAS, abs=1e-6)
 
 
-def test_settle_waits_for_listening_and_gives_way_to_any_move() -> None:
-    """Nothing glides while the robot isn't listening, and a gesture or other move replaces a glide at once."""
+def test_listening_returns_to_rest_at_once_and_gives_way_to_any_move() -> None:
+    """Idle, the return waits for the idle delay; listening, it starts at once; any move replaces it at once."""
     manager = MovementManager(MagicMock())
     now = manager._now()
+    manager.state.last_activity_time = now
     manager._last_commanded_pose = clone_full_body_pose(_tilted_pose(20.0))
     manager._update_primary_motion(now)
-    assert not isinstance(manager.state.current_move, SettleMove)
+    assert manager.state.current_move is None
 
-    manager.state.current_move = None
-    manager.move_queue.clear()
     manager._handle_command("set_listening", True, now)
     manager._update_primary_motion(now)
-    assert isinstance(manager.state.current_move, SettleMove)
+    assert isinstance(manager.state.current_move, RestMove)
 
     gesture = _FakeMove(create_head_pose(0, 0, 0, 0, 0, 0, degrees=True))
     manager._handle_command("play_gesture", gesture, now)
@@ -386,22 +389,22 @@ def test_breathing_glides_the_body_home_then_breathes_facing_it() -> None:
     np.testing.assert_allclose(head[:3, :3], _rest_facing(0.6)[:3, :3], atol=1e-9)
 
 
-def test_settle_rests_facing_the_body_home() -> None:
-    """While listening, the head settles to rest relative to the turned body, and the body stays turned."""
+def test_rest_faces_the_body_home() -> None:
+    """The head returns to rest relative to the turned body, and the body stays turned."""
     home = np.deg2rad(90.0)
     tilted = (turn_about_vertical(create_head_pose(0, 0, 0, 0, 12, 0, degrees=True), home), REST_ANTENNAS, home)
-    settle = SettleMove(tilted, home)
+    settle = RestMove(tilted, home)
     assert settle.duration > 0
     head, _, body_yaw = settle.evaluate(settle.duration)
     np.testing.assert_allclose(head, _rest_facing(home), atol=1e-9)
     assert body_yaw == pytest.approx(home)
     assert settle.evaluate(0.0)[2] == pytest.approx(home)
     # Already at rest facing home: nothing to settle, however far from front.
-    assert SettleMove((_rest_facing(home), REST_ANTENNAS, home), home).duration == 0.0
+    assert RestMove((_rest_facing(home), REST_ANTENNAS, home), home).duration == 0.0
 
 
 def test_listening_settle_keeps_the_body_turned() -> None:
-    """The manager's settle glides toward the body's home direction, not back to front."""
+    """The return to rest while listening goes toward the body's home direction, not back to front."""
     manager = MovementManager(MagicMock())
     now = manager._now()
     manager._body_home_yaw = 1.0
@@ -409,7 +412,7 @@ def test_listening_settle_keeps_the_body_turned() -> None:
     manager._handle_command("set_listening", True, now)
     manager._update_primary_motion(now)
     settle = manager.state.current_move
-    assert isinstance(settle, SettleMove)
+    assert isinstance(settle, RestMove)
     _, _, body_yaw = manager._get_primary_pose(now + settle.duration)
     assert body_yaw == pytest.approx(1.0)
 
@@ -559,10 +562,10 @@ def test_breathing_mode_keeps_upstream_breathing() -> None:
 
 
 def test_rest_returns_quickly_and_gently() -> None:
-    """The return to rest is much quicker than the listening glide, starts at the held pose and ends at rest."""
+    """The return to rest takes under a second for a 20° tilt, starts at the held pose and ends at rest."""
     held = _tilted_pose(20.0, (1.2, -1.2))
-    rest, settle = RestMove(held), SettleMove(held)
-    assert REST_MIN_SECONDS <= rest.duration < settle.duration / 2
+    rest = RestMove(held)
+    assert REST_MIN_SECONDS <= rest.duration < 1.0
     head, antennas, _ = rest.evaluate(0.0)
     np.testing.assert_allclose(head, held[0], atol=1e-9)
     np.testing.assert_allclose(antennas, (1.2, -1.2))

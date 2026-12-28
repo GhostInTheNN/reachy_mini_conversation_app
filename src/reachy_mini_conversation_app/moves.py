@@ -21,13 +21,13 @@ Units and frames
 - Antennas and `body_yaw` are in radians.
 - Head poses are in the world frame. The body has a home direction (`body_home_yaw`), within
   `BODY_HOME_LIMIT` of front: what the body faces when the app starts, then the end of the last
-  body turn (`queue_body_turn`). The return to rest and the listening settle rest facing it, recorded
+  body turn (`queue_body_turn`). The return to rest, idle or listening, rests facing it, recorded
   emotions, gestures and dances play turned toward it, and `BodyGotoMove`s are planned relative to
   it, so a body turn stays until another turn.
 
 Safety
 - Listening freezes antennas, then blends them back on unfreeze.
-- While listening, a pose left behind by a cut-off move glides slowly back to rest (`SettleMove`).
+- While listening, a pose left behind by a cut-off move returns quickly to rest (`RestMove`), as when idle.
 - Interpolations and blends are used to avoid jumps at all times.
 - `set_target` errors are rate-limited in logs.
 - Every command passes one final guard (`guard_full_body_command`): the body stays within
@@ -108,16 +108,10 @@ BODY_TURN_DEG_PER_S = 40.0
 BODY_FRONT_TOLERANCE = float(np.deg2rad(5.0))
 # Breathing brings the body back to its home direction at this constant speed.
 BREATHING_BODY_DEG_PER_S = 60.0
-# While the robot listens, a held pose returns to rest at these average speeds: slow, so the motors stay quiet
-# near the microphones. The minimum-jerk profile peaks at about twice the average.
-SETTLE_HEAD_DEG_PER_S = 8.0
-SETTLE_HEAD_MM_PER_S = 10.0
-SETTLE_ANTENNA_DEG_PER_S = 45.0
-SETTLE_BODY_DEG_PER_S = 10.0
-SETTLE_MIN_SECONDS = 1.0
-SETTLE_MAX_SECONDS = 4.0
-# Otherwise a pose left away from rest returns quickly (RestMove), at these average speeds and in at least
-# REST_MIN_SECONDS; the body at BODY_TURN_DEG_PER_S. Quick, purposeful motion stays clean where a slow glide shakes.
+# A pose left away from rest returns quickly (RestMove), at these average speeds and in at least REST_MIN_SECONDS;
+# the body at BODY_TURN_DEG_PER_S. The minimum-jerk profile peaks at 1.875 times the average. Quick, purposeful
+# motion stays clean where a slow glide shakes (stick-slip in the head's joints), so it is quick while the robot
+# listens too: a short whir of the motors near the microphones is the lesser evil.
 REST_HEAD_DEG_PER_S = 40.0
 REST_HEAD_MM_PER_S = 40.0
 REST_ANTENNA_DEG_PER_S = 110.0  # within ANTENNA_RAD_PER_S
@@ -374,22 +368,6 @@ def _distance_from_rest(pose: FullBodyPose, home_body_yaw: float) -> tuple[float
     return head_degrees, head_mm, antenna_degrees, body_degrees
 
 
-def _settle_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
-    """Return how long a slow glide from ``pose`` back to rest takes, or 0.0 when it is already there."""
-    distance = _distance_from_rest(pose, home_body_yaw)
-    if distance is None:
-        return 0.0
-    head_degrees, head_mm, antenna_degrees, body_degrees = distance
-    seconds = max(
-        head_degrees / SETTLE_HEAD_DEG_PER_S,
-        head_mm / SETTLE_HEAD_MM_PER_S,
-        antenna_degrees / SETTLE_ANTENNA_DEG_PER_S,
-        body_degrees / SETTLE_BODY_DEG_PER_S,
-    )
-    seconds = float(np.clip(seconds, SETTLE_MIN_SECONDS, SETTLE_MAX_SECONDS))
-    return max(seconds, body_degrees / BODY_TURN_DEG_PER_S)
-
-
 def _rest_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
     """Return how long a quick return from ``pose`` to rest takes, or 0.0 when it is already there."""
     distance = _distance_from_rest(pose, home_body_yaw)
@@ -405,31 +383,30 @@ def _rest_seconds(pose: FullBodyPose, home_body_yaw: float = 0.0) -> float:
     )
 
 
-class SettleMove(Move):  # type: ignore
-    """Glide from a held pose back to rest, starting and stopping gently, while the robot listens."""
+class RestMove(Move):  # type: ignore
+    """Return quickly from a held pose to rest facing the body's home direction, starting and stopping gently.
+
+    After a look, an antenna pose, an emotion, or an idle move cut short, idle or listening alike. It gives way to
+    any other move.
+    """
 
     def __init__(self, start: FullBodyPose, home_body_yaw: float = 0.0) -> None:
-        """Glide from ``start`` to the rest pose facing ``home_body_yaw``; the duration grows with the distance."""
+        """Return from ``start`` to the rest pose facing ``home_body_yaw``; the duration grows with the distance."""
         self._start_head = np.asarray(start[0], dtype=np.float64).copy()
         self._start_antennas = np.asarray(start[1], dtype=np.float64)
         self._start_body_yaw = float(start[2])
         self._home_body_yaw = float(home_body_yaw)
         self._start_head_in_body = turn_about_vertical(self._start_head, -self._start_body_yaw)
         self._rest_head = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
-        self._duration = self._glide_seconds(start, self._home_body_yaw)
-
-    @staticmethod
-    def _glide_seconds(start: FullBodyPose, home_body_yaw: float) -> float:
-        """Return how long the glide from ``start`` takes, or 0.0 when it is already at rest."""
-        return _settle_seconds(start, home_body_yaw)
+        self._duration = _rest_seconds(start, self._home_body_yaw)
 
     @property
     def duration(self) -> float:
-        """Length of the glide in seconds."""
+        """Length of the return in seconds."""
         return self._duration
 
     def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
-        """Evaluate the glide at time t."""
+        """Evaluate the return at time t."""
         eased = _minimum_jerk(t / self._duration) if self._duration > 0 else 1.0
         body_yaw = (1.0 - eased) * self._start_body_yaw + eased * self._home_body_yaw
         head = turn_about_vertical(
@@ -437,19 +414,6 @@ class SettleMove(Move):  # type: ignore
         )
         antennas = (1.0 - eased) * self._start_antennas + eased * np.asarray(REST_ANTENNAS)
         return head, antennas, body_yaw
-
-
-class RestMove(SettleMove):
-    """Return quickly from a held pose to rest facing the body's home direction, starting and stopping gently.
-
-    The idle return to rest, in place of the slow glide of breathing: after a look, an antenna pose, an emotion, or
-    an idle move cut short. Like the listening glide, it gives way to any other move.
-    """
-
-    @staticmethod
-    def _glide_seconds(start: FullBodyPose, home_body_yaw: float) -> float:
-        """Return how long the return from ``start`` takes, or 0.0 when it is already at rest."""
-        return _rest_seconds(start, home_body_yaw)
 
 
 def _face_following_allowed() -> bool:
@@ -1235,7 +1199,7 @@ class MovementManager:
                 logger.warning("Ignored queue_move command with invalid payload: %s", payload)
         elif command == "play_gesture":
             if any(
-                move is not None and not isinstance(move, (BreathingMove, SettleMove, IdleMove))
+                move is not None and not isinstance(move, (BreathingMove, RestMove, IdleMove))
                 for move in (self.state.current_move, *self.move_queue)
             ):
                 return
@@ -1427,7 +1391,7 @@ class MovementManager:
             move.begin(clone_full_body_pose(self._last_commanded_pose), self._body_home_yaw)
         if isinstance(move, BodyGotoMove) and move.sets_home:
             self._body_home_yaw = float(np.clip(move.target_body_yaw, -BODY_HOME_LIMIT, BODY_HOME_LIMIT))
-        if isinstance(move, (BreathingMove, SettleMove, PlannedMove)) or self.state.last_primary_pose is None:
+        if isinstance(move, (BreathingMove, RestMove, PlannedMove)) or self.state.last_primary_pose is None:
             self._blend = None
         else:
             self._blend = (move, clone_full_body_pose(self.state.last_primary_pose))
@@ -1439,8 +1403,8 @@ class MovementManager:
         current = self.state.current_move
         if (
             current is None
-            # A glide to rest, breathing or an idle move gives way to any other move.
-            or (isinstance(current, (SettleMove, BreathingMove, IdleMove)) and self.move_queue)
+            # A return to rest, breathing or an idle move gives way to any other move.
+            or (isinstance(current, (RestMove, BreathingMove, IdleMove)) and self.move_queue)
             or (
                 # A pose held after a look gives way to the next move.
                 isinstance(current, PlannedMove)
@@ -1493,9 +1457,8 @@ class MovementManager:
             self.state.current_move = None
             self.state.move_start_time = None
             logger.debug("Idle move %s cut short", current.name)
-            # The quick return to rest, not the slow listening settle, even as the user starts to talk: slow
-            # motion makes the head shake on this robot (stick-slip in its joints), which is louder than a quick
-            # move of under a second.
+            # The quick return to rest even as the user starts to talk: slow motion makes the head shake on this
+            # robot (stick-slip in its joints), which is worse than a quick move of under a second.
             self._start_rest(current_time)
             return
         if self.idle_mode == "breathing":
@@ -1627,14 +1590,10 @@ class MovementManager:
         return isinstance(move, (EmotionQueueMove, DanceQueueMove))
 
     def _manage_listening_settle(self, current_time: float) -> None:
-        """While listening with nothing playing, glide a pose left away from rest back to it, slowly."""
+        """While listening with nothing playing, return a pose left away from rest to it, quickly as when idle."""
         if not self._is_listening or self.state.current_move is not None or self.move_queue:
             return
-        settle = SettleMove(self._last_commanded_pose, self._body_home_yaw)
-        if settle.duration > 0:
-            self.state.current_move = settle
-            self.state.move_start_time = current_time
-            logger.debug("Settling back to rest over %.1f s while listening", settle.duration)
+        self._start_rest(current_time)
 
     def _update_primary_motion(self, current_time: float) -> None:
         """Advance queue state and idle behaviours for this tick."""
@@ -1654,7 +1613,9 @@ class MovementManager:
         self._last_listening_blend_time = now
 
         if listening:
-            if isinstance(self.state.current_move, SettleMove):
+            # The antennas hold still while the user talks (a listening cue, and no motor noise at the mics),
+            # except while a return to rest plays: they come back to rest with the head, then freeze there.
+            if isinstance(self.state.current_move, RestMove):
                 listening_antennas = self._listening_antennas = (float(target_antennas[0]), float(target_antennas[1]))
             antennas_cmd = listening_antennas
             new_blend = 0.0
