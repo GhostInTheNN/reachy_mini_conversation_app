@@ -2314,6 +2314,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._active_response_id = None
                 self._audio_response_id = None
                 self._release_held_audio()  # what came plays, as it would have unbuffered
+                self._gestures_awaiting_audio.clear()  # one whose audio never came must not fire next session
                 self._buffered_response_id = None
                 self._replies_buffered = 0  # the next session's first reply gets the longer prebuffer
                 self._audio_awaited = False

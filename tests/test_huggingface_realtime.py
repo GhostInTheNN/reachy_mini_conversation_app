@@ -3505,6 +3505,23 @@ async def test_a_session_ending_with_held_audio_plays_it(monkeypatch: Any) -> No
 
 
 @pytest.mark.asyncio
+async def test_a_gesture_whose_audio_never_came_does_not_outlive_the_session(monkeypatch: Any) -> None:
+    """A sentence's text arrives, the session drops before its audio: its gesture is not left for the next session."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    played: list[str] = []
+    monkeypatch.setattr(handler, "_play_gesture", lambda text, kind, delay=0.0: played.append(text))
+    handler._held_epoch = -1  # as an earlier barge-in leaves it
+    conn.push(
+        _FakeEvent("response.created", response=SimpleNamespace(id="r1", metadata=None)),
+        _FakeEvent("response.output_audio_transcript.delta", response_id="r1", delta="Hi there."),
+    )
+    await _until(lambda: handler._gestures_awaiting_audio != [])
+    await _end_session(conn, task)
+    assert handler._gestures_awaiting_audio == []
+    assert played == []
+
+
+@pytest.mark.asyncio
 async def test_overlapping_replies_keep_their_order(monkeypatch: Any) -> None:
     """A reply whose audio starts while another's is held joins it, after it; its own audio is held from then on."""
     handler, conn, task = await _buffer_session(monkeypatch)
