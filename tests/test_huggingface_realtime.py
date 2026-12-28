@@ -910,10 +910,12 @@ async def test_apply_personality_rearms_the_greeting_for_the_new_personality(mon
     handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
     monkeypatch.setattr(handler, "_restart_session", AsyncMock(return_value=None))
     handler._startup_greeting_sent = True
+    handler._greeting_preempted = True  # the user talked to the old personality
 
     await handler.apply_personality("mars_rover")
 
     assert handler._startup_greeting_sent is False
+    assert handler._greeting_preempted is False
 
 
 @pytest.mark.asyncio
@@ -3195,9 +3197,12 @@ async def test_no_startup_greeting_once_the_moment_has_passed(monkeypatch: Any, 
     gate = asyncio.Event()
     handler, conn, task = await _gated_session(monkeypatch, gate)
     if first == "speech":
-        conn.push(_FakeEvent("input_audio_buffer.speech_started", item_id="u1"))
+        conn.push(
+            _FakeEvent("input_audio_buffer.speech_started", item_id="u1"),
+            _FakeEvent("input_audio_buffer.speech_stopped"),
+            _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="hello", item_id="u1"),
+        )
         await _until(lambda: handler._greeting_preempted)
-        conn.push(_FakeEvent("input_audio_buffer.speech_stopped"))
     elif first == "typed turn":
         monkeypatch.setattr(handler, "_send_typed_turn", AsyncMock())
         await handler.say("What time is it?")
@@ -3224,3 +3229,100 @@ async def test_a_session_that_ends_first_drops_its_waiting_greeting(monkeypatch:
     await asyncio.sleep(0.02)
     conn.conversation.item.create.assert_not_awaited()
     assert not handler._startup_greeting_sent
+
+
+def _greetings(*conns: _ScriptedConn) -> int:
+    return sum(conn.conversation.item.create.await_count for conn in conns)
+
+
+@pytest.mark.asyncio
+async def test_speech_detected_without_a_turn_does_not_cost_the_greeting(monkeypatch: Any) -> None:
+    """Noise or echo starts speech detection but transcribes to nothing: the greeting still comes."""
+    gate = asyncio.Event()
+    handler, conn, task = await _gated_session(monkeypatch, gate)
+    conn.push(
+        _FakeEvent("input_audio_buffer.speech_started", item_id="u1"),
+        _FakeEvent("input_audio_buffer.speech_stopped"),
+        _FakeEvent("conversation.item.input_audio_transcription.completed", transcript="  ", item_id="u1"),
+    )
+    await asyncio.sleep(0.02)
+    assert not handler._greeting_preempted
+    gate.set()
+    await _until(lambda: len(conn.created) == 1)
+    await _end_session(conn, task)
+    assert _greetings(conn) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_greeting_waits_for_the_conversation_to_clear(monkeypatch: Any) -> None:
+    """Heard speech at gate time: the greeting waits, then goes once it clears."""
+    monkeypatch.setattr(hf_mod, "_GREETING_BUSY_POLL_S", 0.005)
+    gate = asyncio.Event()
+    handler, conn, task = await _gated_session(monkeypatch, gate)
+    handler._set_listening(server=True)
+    gate.set()
+    await asyncio.sleep(0.05)
+    assert _greetings(conn) == 0 and not handler._startup_greeting_sent
+    handler._set_listening(server=False)
+    await _until(lambda: len(conn.created) == 1)
+    await _end_session(conn, task)
+    assert _greetings(conn) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_that_stays_busy_skips_the_greeting(monkeypatch: Any) -> None:
+    """Busy past the wait (a long response): the greeting is skipped rather than talking over it."""
+    monkeypatch.setattr(hf_mod, "_GREETING_BUSY_POLL_S", 0.005)
+    monkeypatch.setattr(hf_mod, "_GREETING_BUSY_WAIT_S", 0.05)
+    gate = asyncio.Event()
+    handler, conn, task = await _gated_session(monkeypatch, gate)
+    handler._response_done_event.clear()
+    gate.set()
+    await _until(lambda: handler._startup_greeting_sent)
+    handler._response_done_event.set()
+    await _end_session(conn, task)
+    assert _greetings(conn) == 0
+
+
+@pytest.mark.asyncio
+async def test_with_the_gate_open_a_session_greets_at_once(monkeypatch: Any) -> None:
+    """Start-up settled long ago (a reconnect, a new backend): the greeting is queued as the session opens."""
+    gate = asyncio.Event()
+    gate.set()
+    handler, conn, task = await _gated_session(monkeypatch, gate)
+    await _until(lambda: len(conn.created) == 1)
+    assert handler._greeting_task is None
+    await _end_session(conn, task)
+    assert _greetings(conn) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_after_a_dropped_greeting_greets_exactly_once(monkeypatch: Any) -> None:
+    """The first session ends while its greeting waits; the next one greets, once, when the gate opens."""
+    gate = asyncio.Event()
+    handler, first, task = await _gated_session(monkeypatch, gate)
+    await _end_session(first, task)
+    second = _ScriptedConn(lambda n, _kw: _reply(f"r{n}"))
+    task = await _open_session(handler, second)
+    gate.set()
+    await _until(lambda: len(second.created) == 1)
+    await asyncio.sleep(0.05)
+    await _end_session(second, task)
+    assert (_greetings(first), _greetings(second)) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_before_a_dropped_session_still_counts_after_the_reconnect(monkeypatch: Any) -> None:
+    """The user spoke, then the session dropped before the gate opened: the next session does not greet mid-talk."""
+    gate = asyncio.Event()
+    handler, first, task = await _gated_session(monkeypatch, gate)
+    first.push(_FakeEvent("conversation.item.input_audio_transcription.completed", transcript="hello", item_id="u1"))
+    await _until(lambda: handler._greeting_preempted)
+    await _end_session(first, task)
+    second = _ScriptedConn(lambda n, _kw: _reply(f"r{n}"))
+    task = await _open_session(handler, second)
+    gate.set()
+    await _until(lambda: handler._startup_greeting_sent)
+    await asyncio.sleep(0.02)
+    await _end_session(second, task)
+    assert _greetings(first, second) == 0

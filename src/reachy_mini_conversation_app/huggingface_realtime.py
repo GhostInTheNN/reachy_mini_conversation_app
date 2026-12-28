@@ -94,6 +94,9 @@ _NAP_WAKE_TIMEOUT_S: Final[float] = 8.0
 _SAY_WAKE_TIMEOUT_S: Final[float] = 4.0
 # The startup greeting waits at most this long for start-up to settle (LocalStream's greeting gate), then greets.
 _GREETING_MAX_WAIT_S: Final[float] = 30.0
+# Then, while the user is heard or a response plays, it waits up to this long more, checking at this interval.
+_GREETING_BUSY_WAIT_S: Final[float] = 10.0
+_GREETING_BUSY_POLL_S: Final[float] = 0.1
 # Speech starts remembered per user item, to tell the turn that asked for a nap from the next one.
 _SPEECH_STARTS_KEPT: Final[int] = 16
 # A background announcement (a timer ending) waits this long at most for a session, and for the user to stop
@@ -367,7 +370,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_first_audio_at: float | None = None
         self._startup_greeting_sent = False
         self._greeting_item_id: str | None = None
-        # The greeting waiting for start-up to settle, and whether the user spoke or typed first this session.
+        # The greeting waiting for start-up to settle, and whether the user took a turn (spoke, transcribed to
+        # something, or typed) before it went. Kept across a dropped session until the greeting is sent or skipped.
         self._greeting_task: asyncio.Task[None] | None = None
         self._greeting_preempted = False
         self._in_flight_tool_calls: set[str] = set()
@@ -823,8 +827,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # A personality introduces itself when its session opens. Picking one in
         # the panel rebuilds the whole backend, so it gets that for free; a live
         # swap — an accessory placed on the reader — reuses this handler, whose
-        # gate is still closed from the session before.
+        # gate is still closed from the session before. Turns taken before do not count against it.
         self._startup_greeting_sent = False
+        self._greeting_preempted = False
         self._greeting_item_id = None
 
         if self.connection is not None:
@@ -1224,16 +1229,31 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             await asyncio.wait_for(gate.wait(), _GREETING_MAX_WAIT_S)
         except TimeoutError:
             logger.warning("Start-up did not settle within %.0f s; greeting anyway", _GREETING_MAX_WAIT_S)
+        # Speech detected (perhaps noise or echo) or a response playing: wait for it to clear, not to talk over it.
+        deadline = time.monotonic() + _GREETING_BUSY_WAIT_S
+        while (self.listening() or self.response_active()) and not self._greeting_preempted:
+            if time.monotonic() >= deadline:
+                self._skip_startup_greeting("the conversation is still busy")
+                return
+            await asyncio.sleep(_GREETING_BUSY_POLL_S)
+        await self._greet_unless_the_moment_passed()
+
+    async def _greet_unless_the_moment_passed(self) -> None:
+        """Queue the startup greeting, unless the user took a turn first or the robot naps."""
+        if self._startup_greeting_sent:
+            return
         nap = self.deps.nap
-        if self._greeting_preempted or self.listening() or self.response_active():
-            logger.info("Skipping the startup greeting: the conversation has already started")
-            self._startup_greeting_sent = True
-            return
-        if nap is not None and nap.napping:
-            logger.info("Skipping the startup greeting: the robot is napping")
-            self._startup_greeting_sent = True
-            return
-        await self._send_startup_greeting_prompt()
+        if self._greeting_preempted:
+            self._skip_startup_greeting("the user spoke or typed first")
+        elif nap is not None and nap.napping:
+            self._skip_startup_greeting("the robot is napping")
+        else:
+            await self._send_startup_greeting_prompt()
+
+    def _skip_startup_greeting(self, why: str) -> None:
+        logger.info("Skipping the startup greeting: %s", why)
+        self._startup_greeting_sent = True
+        self._greeting_preempted = False
 
     async def _send_startup_greeting_prompt(self) -> None:
         """Prompt the model to open the conversation once the session is ready."""
@@ -1265,6 +1285,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             )
             self._greeting_item_id = greeting_item_id
             self._startup_greeting_sent = True
+            self._greeting_preempted = False
             self._mark_activity("startup_greeting_prompt")
             # Tagged so the prompt is deleted on its own reply's response.done, not on
             # that of a reply to the user who spoke first.
@@ -1837,10 +1858,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 # Start the response sender worker
                 response_sender_task = asyncio.create_task(self._response_sender_loop(), name="response-sender")
-                self._greeting_preempted = False
                 gate = self.greeting_gate
                 if gate is None or gate.is_set():
-                    await self._send_startup_greeting_prompt()
+                    await self._greet_unless_the_moment_passed()
                 elif not self._startup_greeting_sent:
                     self._greeting_task = asyncio.create_task(self._greet_once_settled(gate), name="startup-greeting")
 
@@ -1848,7 +1868,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     logger.debug("Realtime event: %s", event.type)
                     if event.type == "input_audio_buffer.speech_started":
                         self._mark_activity("user_speech_started")
-                        self._greeting_preempted = True
                         speech_item_id = getattr(event, "item_id", None)
                         if isinstance(speech_item_id, str):
                             if len(self._speech_started_at) >= _SPEECH_STARTS_KEPT:
@@ -1971,6 +1990,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         # gets no event that marks it dismissed) and the follow-up is dropped
                         # although the server only resumes its reply. That option is not used here.
                         self._user_turns += 1
+                        self._greeting_preempted = True
                         self._drop_parked_followup()
                         self._in_flight_tool_calls.clear()
                         self._reset_tool_batch()
