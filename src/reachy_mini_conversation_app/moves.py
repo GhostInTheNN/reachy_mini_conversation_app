@@ -1593,6 +1593,8 @@ class MovementManager:
         """While listening with nothing playing, return a pose left away from rest to it, quickly as when idle."""
         if not self._is_listening or self.state.current_move is not None or self.move_queue:
             return
+        if self._head_tracking and self._track_anchor is None:
+            return  # face following aims the head; a rest would only restart over and over
         self._start_rest(current_time)
 
     def _update_primary_motion(self, current_time: float) -> None:

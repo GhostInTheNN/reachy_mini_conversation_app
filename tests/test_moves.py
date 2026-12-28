@@ -417,6 +417,18 @@ def test_listening_settle_keeps_the_body_turned() -> None:
     assert body_yaw == pytest.approx(1.0)
 
 
+def test_no_listening_settle_while_face_following_aims_the_head() -> None:
+    """While the daemon aims the head at a face, listening does not start a return to rest."""
+    manager = MovementManager(MagicMock())
+    now = manager._now()
+    manager._last_commanded_pose = _tilted_pose(20.0)
+    manager._head_tracking = True
+    manager._track_anchor = None
+    manager._handle_command("set_listening", True, now)
+    manager._manage_listening_settle(now)
+    assert manager.state.current_move is None
+
+
 def test_a_body_turn_sets_the_body_home_and_the_rest_keeps_it() -> None:
     """A body turn becomes the body's home when it starts: the return to rest afterwards keeps the turn."""
     robot = MagicMock()

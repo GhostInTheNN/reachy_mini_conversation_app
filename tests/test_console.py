@@ -2247,6 +2247,21 @@ def test_an_effect_at_volume_zero_or_silent_is_not_played(
     assert stream.play_effect("/sounds/yawn.ogg", 0.0) == 0.0
     monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: np.zeros(8000, dtype=np.float32))
     assert stream.play_effect("/sounds/silence.ogg", 0.6) == 0.0
+    monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: np.full(8000, 1e-4, dtype=np.float32))
+    assert stream.play_effect("/sounds/near_silence.ogg", 0.6) == 0.0
+    assert pushed == []
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_an_effect_with_a_bad_sample_is_not_played(
+    effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]], monkeypatch: pytest.MonkeyPatch, bad: float
+) -> None:
+    """A NaN or Inf sample (a broken float file) is not turned into a buffer of noise."""
+    stream, _handler, pushed = effect_stream
+    samples = np.full(8000, 0.1, dtype=np.float32)
+    samples[100] = bad
+    monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: samples)
+    assert stream.play_effect("/sounds/broken.wav", 0.6) == 0.0
     assert pushed == []
 
 

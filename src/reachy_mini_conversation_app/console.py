@@ -132,6 +132,7 @@ PLAYBACK_LEAD_SECONDS = 0.1  # paced chunks reach the SDK this far ahead of thei
 # A sound effect plays as loud as the robot's voice at volume 1: its peak is scaled to volume times this, the
 # peak of the assistant's speech. By peak, not RMS: a breathy sound scaled to the voice's RMS would clip.
 EFFECT_VOICE_PEAK = 0.9
+EFFECT_MIN_PEAK = 1e-3  # below this (or not finite) a sound is treated as silence, not boosted thousands of times
 EFFECT_PUSH_TIMEOUT_S = 2.0  # how long a sound effect waits for the stream loop to take it
 
 
@@ -368,7 +369,7 @@ class LocalStream:
             if samples.size == 0:
                 return 0.0
             peak = float(np.max(np.abs(samples)))
-            if peak <= 0.0 or volume <= 0.0:
+            if not np.isfinite(peak) or peak < EFFECT_MIN_PEAK or volume <= 0.0:
                 return 0.0
             target = float(min(volume, 1.0)) * EFFECT_VOICE_PEAK
             samples = np.clip(samples * (target / peak), -1.0, 1.0).astype(np.float32)
