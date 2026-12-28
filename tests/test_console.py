@@ -2343,3 +2343,23 @@ def test_timers_and_the_speech_wobble_for_the_idle_routine() -> None:
     robot.enable_wobbling.assert_called_once()
     robot.enable_wobbling.side_effect = RuntimeError("gone")
     stream.set_speech_wobble(True)  # logged, not raised
+
+
+@pytest.mark.asyncio
+async def test_muting_the_mic_tells_the_handler_once_so_listening_cannot_stick() -> None:
+    """A mute (or the nap holding the mic) stops audio reaching the handler: it hears once that the mic closed."""
+    stream, app, nap = _gated_stream(rpc_client=False)
+    handler = stream.handler
+    await _speak(stream)
+    handler.mic_closed.assert_not_called()
+
+    _rpc_call(app, "conversation.mic", {"muted": True})  # a wakeword service closing its turn
+    for _ in range(3):
+        await _speak(stream)
+    handler.mic_closed.assert_called_once()
+
+    _rpc_call(app, "conversation.mic", {"muted": False})
+    await _speak(stream)
+    nap.mic_held = True  # the robot's own sound plays
+    await _speak(stream)
+    assert handler.mic_closed.call_count == 2

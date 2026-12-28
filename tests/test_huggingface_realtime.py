@@ -3134,3 +3134,19 @@ async def test_a_typed_turn_that_fails_after_its_caller_left_is_logged(caplog: A
     loop.set_exception_handler(None)
     assert "Sending a typed turn failed: RuntimeError: socket closed" in caplog.text
     assert unretrieved == []
+
+
+def test_a_closed_mic_clears_a_listening_vote_nothing_else_would() -> None:
+    """Server VAD heard speech start, then the mic was muted: no speech_stopped can come, so the vote is dropped."""
+    movement_manager = MagicMock()
+    handler = HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=movement_manager))
+    handler._set_listening(server=True)
+    assert handler.listening()
+    movement_manager.set_listening.assert_called_once_with(True)
+
+    handler.mic_closed()
+
+    assert not handler.listening()
+    assert movement_manager.set_listening.call_args == call(False)
+    handler.mic_closed()  # nothing more to clear
+    assert movement_manager.set_listening.call_count == 2

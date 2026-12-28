@@ -707,6 +707,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Return True while local or server speech detection hears the user."""
         return self._movement_listening
 
+    def mic_closed(self) -> None:
+        """Drop both listening votes: with no more audio, nothing would clear them.
+
+        The server's VAD ends a speech segment only on the silence it hears. A mute (a wakeword service closing
+        its turn) during one, often the robot's own reply heard as speech, left the server vote on with nothing
+        to send the speech_stopped, so the robot kept "listening": no idle moves, and its antennas frozen.
+        """
+        if self._movement_listening or self._server_speech or self._local_speech:
+            logger.debug("Microphone closed: no longer listening")
+        self._reset_listening()
+
     async def _cancel_partial_transcript_task(self) -> None:
         if self.partial_transcript_task and not self.partial_transcript_task.done():
             self.partial_transcript_task.cancel()

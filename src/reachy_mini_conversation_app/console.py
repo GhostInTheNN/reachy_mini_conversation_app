@@ -176,6 +176,7 @@ class LocalStream:
         # Audio heard while muted, kept briefly so an unmute can start a little in the past
         # (a wakeword service unmutes after the wakeword, by when the request has begun).
         self._muted_audio: deque[tuple[float, AudioFrame]] = deque()
+        self._mic_reaches_handler = True  # the last frame went to the handler (see _close_mic_to_handler)
         self._preroll_from: float | None = None
         # Nap gate. Once an /rpc client (a wakeword service) mutes or unmutes the mic, it decides when the user
         # talks to the robot: a resting robot then hears nothing until a fresh unmute, one sent after the nap
@@ -1296,13 +1297,16 @@ class LocalStream:
         if nap is not None and nap.mic_held:
             # The sleep or wake move's sound plays: the mic would hear it as the user. Dropped, not kept
             # for a pre-roll, and the user's own mute is left as it is.
+            self._close_mic_to_handler()
             return
         if self._mic_muted or self.nap_gate:
             # Gated by the nap like a mute: kept briefly, so a fresh unmute's pre-roll still has it.
+            self._close_mic_to_handler()
             self._muted_audio.append((captured_at, frame))
             while self._muted_audio and self._muted_audio[0][0] < captured_at - MUTED_PREROLL_MAX_S:
                 self._muted_audio.popleft()
             return
+        self._mic_reaches_handler = True
         since, self._preroll_from = self._preroll_from, None
         if since is not None:
             for buffered_at, buffered in self._muted_audio:
@@ -1311,6 +1315,12 @@ class LocalStream:
         self._muted_audio.clear()
         await self.handler.receive(frame)
         self._emit_level("user", frame[1])
+
+    def _close_mic_to_handler(self) -> None:
+        """Tell the handler, once, that the microphone stopped reaching it: a vote that it hears the user is stale."""
+        if self._mic_reaches_handler:
+            self._mic_reaches_handler = False
+            self.handler.mic_closed()
 
     async def record_loop(self) -> None:
         """Read mic frames from the recorder and forward them to the handler."""

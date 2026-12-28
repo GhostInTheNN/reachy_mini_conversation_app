@@ -115,6 +115,12 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         """Return True while the user is heard speaking. Backends override it."""
         return False
 
+    def mic_closed(self) -> None:
+        """Forget hearing the user: the microphone stopped reaching the handler (muted, gated or held).
+
+        Called on the stream loop. Backends that track listening override it.
+        """
+
     async def emit(self) -> HandlerOutput:
         """Emit the next queued output."""
         return await wait_for_item(self.output_queue)
