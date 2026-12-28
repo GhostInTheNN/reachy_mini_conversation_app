@@ -462,7 +462,7 @@ class Config:
     )
     IDLE_BOREDOM_MOVES = _env_names("IDLE_BOREDOM_MOVES", "boredom1,boredom2,boredom1")
     IDLE_YAWN_MOVE = os.getenv("IDLE_YAWN_MOVE", "tired1").strip()
-    IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.3))
+    IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.6))
     IDLE_AUTO_NAP = _env_flag("IDLE_AUTO_NAP", default=True)
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
     # Optional bearer for HF_REALTIME_CONNECTION_MODE=local; HF_TOKEN is used when unset.
@@ -599,7 +599,7 @@ def refresh_runtime_config_from_env() -> None:
     )
     config.IDLE_BOREDOM_MOVES = _env_names("IDLE_BOREDOM_MOVES", "boredom1,boredom2,boredom1")
     config.IDLE_YAWN_MOVE = os.getenv("IDLE_YAWN_MOVE", "tired1").strip()
-    config.IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.3))
+    config.IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.6))
     config.IDLE_AUTO_NAP = _env_flag("IDLE_AUTO_NAP", default=True)
 
 

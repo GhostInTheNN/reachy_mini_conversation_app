@@ -129,6 +129,9 @@ LEGACY_STARTUP_ENV_NAMES = (
 BACKEND_RETRY_DELAY_SECONDS = 5.0
 CONVERSATION_HISTORY_LIMIT = 200  # events, about 100 exchanges
 PLAYBACK_LEAD_SECONDS = 0.1  # paced chunks reach the SDK this far ahead of their slot
+# A sound effect plays as loud as the robot's voice at volume 1: its peak is scaled to volume times this, the
+# peak of the assistant's speech. By peak, not RMS: a breathy sound scaled to the voice's RMS would clip.
+EFFECT_VOICE_PEAK = 0.9
 EFFECT_PUSH_TIMEOUT_S = 2.0  # how long a sound effect waits for the stream loop to take it
 
 
@@ -348,9 +351,11 @@ class LocalStream:
         except Exception as e:
             logger.warning("Could not turn the speech wobble %s: %s", "on" if enabled else "off", e)
 
-    def play_effect(self, path: str, gain: float) -> float:
-        """Play the sound file at ``path`` at ``gain`` through the speaker; return how long it plays, in seconds.
+    def play_effect(self, path: str, volume: float) -> float:
+        """Play the sound file at ``path`` through the speaker; return how long it plays, in seconds.
 
+        ``volume`` is its loudness relative to the robot's voice, from 0 (silent) to 1 (as loud): the sound's peak
+        is scaled to ``volume * EFFECT_VOICE_PEAK``, however loud the file was recorded, and never past full scale.
         Decoded here and pushed like the assistant's voice, so its volume is the app's own: the SDK plays a file
         only at the speaker's volume. It goes through the stream loop, which keeps the playback clock, so speech
         queued after it and the echo check know the robot is making a sound. Not played (0.0) while the
@@ -361,7 +366,11 @@ class LocalStream:
             samples = decode_sound_file(path, sample_rate)
             if samples.size == 0:
                 return 0.0
-            samples = np.clip(samples * float(np.clip(gain, 0.0, 1.0)), -1.0, 1.0).astype(np.float32)
+            peak = float(np.max(np.abs(samples)))
+            if peak <= 0.0 or volume <= 0.0:
+                return 0.0
+            target = float(min(volume, 1.0)) * EFFECT_VOICE_PEAK
+            samples = np.clip(samples * (target / peak), -1.0, 1.0).astype(np.float32)
             loop = self._asyncio_loop
             if loop is None or not loop.is_running():
                 logger.warning("Not playing %s: the conversation is not running", path)

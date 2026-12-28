@@ -2216,19 +2216,38 @@ def effect_stream(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[LocalStream
         loop.close()
 
 
-def test_an_effect_plays_scaled_and_never_louder_than_it_was(
+def _quiet_recording(path: str, rate: int) -> np.ndarray:
+    """Half a second of a sound recorded quietly, peaking at 0.128 like the yawn."""
+    return (0.128 * np.sin(np.linspace(0.0, 40.0 * np.pi, 8000))).astype(np.float32)
+
+
+@pytest.mark.parametrize(("volume", "peak"), [(0.6, 0.54), (1.0, 0.9), (4.0, 0.9), (0.05, 0.045)])
+def test_an_effect_plays_relative_to_the_voice_however_it_was_recorded(
     effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]],
+    monkeypatch: pytest.MonkeyPatch,
+    volume: float,
+    peak: float,
 ) -> None:
-    """A sound effect is decoded, scaled by its gain and pushed like speech; its length comes back."""
-    stream, handler, pushed = effect_stream
-    assert stream.play_effect("/sounds/yawn.ogg", 0.3) == pytest.approx(0.5)
+    """A sound's peak is scaled to its volume times the voice's peak: a quiet recording is heard, never clipped."""
+    stream, _handler, pushed = effect_stream
+    monkeypatch.setattr(console_mod, "decode_sound_file", _quiet_recording)
+    assert stream.play_effect("/sounds/yawn.ogg", volume) == pytest.approx(0.5)
     assert len(pushed) == 1
     assert pushed[0].dtype == np.float32
-    np.testing.assert_allclose(pushed[0], 0.15)
-    handler.playback_until = 0.0
-    stream._playback_clock = 0.0
-    stream.play_effect("/sounds/yawn.ogg", 4.0)
-    np.testing.assert_allclose(pushed[1], 0.5)  # a gain above 1 is taken as 1
+    assert float(np.max(np.abs(pushed[0]))) == pytest.approx(peak, rel=1e-3)
+    assert float(np.max(np.abs(pushed[0]))) <= console_mod.EFFECT_VOICE_PEAK + 1e-6  # a volume above 1 is 1
+    np.testing.assert_allclose(pushed[0] / peak, _quiet_recording("", 0) / 0.128, atol=2e-3)  # the same sound
+
+
+def test_an_effect_at_volume_zero_or_silent_is_not_played(
+    effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Volume 0 is silent, and a file of silence is not blown up to the voice's loudness."""
+    stream, _handler, pushed = effect_stream
+    assert stream.play_effect("/sounds/yawn.ogg", 0.0) == 0.0
+    monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: np.zeros(8000, dtype=np.float32))
+    assert stream.play_effect("/sounds/silence.ogg", 0.6) == 0.0
+    assert pushed == []
 
 
 def test_an_effect_counts_as_playback(effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]]) -> None:

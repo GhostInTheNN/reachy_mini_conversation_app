@@ -141,7 +141,7 @@ def test_idle_knobs_default_and_follow_environment(monkeypatch: pytest.MonkeyPat
     )
     assert (cfg.IDLE_HOME_AFTER_S, cfg.IDLE_BOREDOM_STEP_MINUTES) == (60.0, 20.0)
     assert cfg.IDLE_BOREDOM_MOVES == ("boredom1", "boredom2", "boredom1")
-    assert (cfg.IDLE_YAWN_MOVE, cfg.IDLE_YAWN_VOLUME, cfg.IDLE_AUTO_NAP) == ("tired1", 0.3, True)
+    assert (cfg.IDLE_YAWN_MOVE, cfg.IDLE_YAWN_VOLUME, cfg.IDLE_AUTO_NAP) == ("tired1", 0.6, True)
 
     monkeypatch.setenv("IDLE_FIDGET_MIN_S", "5")
     monkeypatch.setenv("IDLE_TWITCH_MIN_S", "soon")

@@ -293,7 +293,7 @@ def test_the_routine_is_off_while_napping() -> None:
 
 
 def test_boredom_then_a_quiet_yawn_then_a_nap() -> None:
-    """Every 20 min a silent bored move; with the third, a yawn at low volume, the mic held, then a nap."""
+    """Every 20 min a silent bored move; with the third, a yawn a bit quieter than the voice, the mic held, then a nap."""
     bench = _bench(fidget_s=NO_FIDGETS, twitch_s=NO_FIDGETS)
     quiet_since = bench.t
     bench.run(1199.0)
@@ -310,7 +310,7 @@ def test_boredom_then_a_quiet_yawn_then_a_nap() -> None:
     assert bench.events[yawn_at + 1 :] == [
         ("hold_mic", 4.0),  # the mic is shut before the sound starts...
         ("wobble", False),  # the yawn moves the head itself
-        ("sound", "/sounds/tired1.ogg", 0.3),
+        ("sound", "/sounds/tired1.ogg", 0.6),
         ("hold_mic", 0.05),  # ...and stays shut while it plays
         ("wobble", True),  # back on once the sound has played, before the nap
         ("nap",),
@@ -389,7 +389,7 @@ def test_a_yawn_sound_that_cannot_play_still_ends_in_a_nap() -> None:
     assert bench.events[yawn_at + 1 :] == [
         ("hold_mic", 4.0),
         ("wobble", False),
-        ("sound", "/sounds/tired1.ogg", 0.3),
+        ("sound", "/sounds/tired1.ogg", 0.6),
         ("wobble", True),
         ("nap",),
     ]

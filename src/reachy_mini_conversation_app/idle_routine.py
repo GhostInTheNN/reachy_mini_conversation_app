@@ -8,8 +8,9 @@ fresh wakeword unmute), the body turns back to front if a conversation left it t
   the body, now and then a double glance; each a quick move out, a hold, and back to rest facing home (``GlanceMove``);
 - antenna twitches, every ``twitch_s`` seconds and never within ``TWITCH_GAP_S`` of a fidget: the "alive" signal;
 - boredom, every ``boredom_step_s`` of quiet: a silent bored emotion for each of ``boredom_moves`` but the last;
-  with the last, the robot dozes off: the bored move, a yawn played quietly (``yawn_volume``), then a nap. It does
-  not doze off while a kitchen timer runs, so it is up when the timer rings; it dozes off once none does.
+  with the last, the robot dozes off: the bored move, a yawn a bit quieter than its voice (``yawn_volume``), then
+  a nap. It does not doze off while a kitchen timer runs, so it is up when the timer rings; it dozes off once none
+  does.
 
 Nothing plays during a conversation: the routine holds off while the robot speaks, a response is under way or the
 user is heard, and the movement loop cuts an idle move short for any of these or any other move. Nothing plays
@@ -96,8 +97,8 @@ class IdleSignals(Protocol):
         """Return True while the robot speaks, a response is under way, or the user is heard speaking."""
         ...
 
-    def play_effect(self, path: str, gain: float) -> float:
-        """Play a sound file at ``gain`` through the speaker; return how long it plays, 0.0 if it does not."""
+    def play_effect(self, path: str, volume: float) -> float:
+        """Play a sound file at ``volume`` relative to the robot's voice; return how long it plays, 0.0 if not."""
         ...
 
     def timers_running(self) -> bool:
@@ -137,7 +138,7 @@ class IdleSettings:
     boredom_step_s: float = 1200.0  # 0 turns boredom off
     boredom_moves: tuple[str, ...] = ("boredom1", "boredom2", "boredom1")
     yawn_move: str = "tired1"  # empty: no yawn
-    yawn_volume: float = 0.3
+    yawn_volume: float = 0.6
     auto_nap: bool = True
 
     @classmethod
@@ -428,7 +429,7 @@ class IdleRoutine:
         return True
 
     def _doze_off(self, since: float) -> None:
-        """Yawn quietly, then nap; a cut, an interaction or a stop on the way keeps the robot up.
+        """Yawn, then nap; a cut, an interaction or a stop on the way keeps the robot up.
 
         Called at rest. A yawn the loop refuses is offered again later; anything else settles it.
         """
@@ -469,8 +470,8 @@ class IdleRoutine:
 
         It ends at a ``time.monotonic()`` time. The speech wobble is off while it plays: the yawn moves the head
         itself. The microphone is held shut meanwhile, so the sound is not heard as the user. The SDK has no volume per
-        sound: the app decodes it and plays it scaled. One that cannot be decoded is not played; it never plays
-        at full volume.
+        sound: the app decodes it and scales it to ``yawn_volume`` of the voice's loudness. One that cannot be decoded
+        is not played; it never plays past that.
         """
         volume = self._settings.yawn_volume
         path = yawn.sound_path

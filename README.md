@@ -119,7 +119,7 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 | `IDLE_BOREDOM_STEP_MINUTES` | Minutes of quiet between boredom stages; `0` turns boredom off, otherwise at least `0.5`. Default `20`. |
 | `IDLE_BOREDOM_MOVES` | Recorded emotions played as boredom stages, comma-separated; with the last one the robot dozes off. Default `boredom1,boredom2,boredom1`. |
 | `IDLE_YAWN_MOVE` | The recorded emotion yawned before dozing off; empty for none. Default `tired1`. |
-| `IDLE_YAWN_VOLUME` | Volume of the yawn's sound, from `0` (silent) to `1`, relative to the speaker volume. Default `0.3`. |
+| `IDLE_YAWN_VOLUME` | Loudness of the yawn's sound relative to the robot's voice, from `0` (silent) to `1` (as loud): its peak is scaled to that of the voice, however loud the file is. Default `0.6`, clearly audible but a bit quieter than the voice. |
 | `IDLE_AUTO_NAP` | Doze off (yawn, then nap) after the last boredom stage. Default `true`. |
 | `REACHY_MINI_APP_TIMEOUT_MINUTES` | Minutes of inactivity before Reachy goes to sleep and the app stops. Defaults to `1440` (one day); set to `0` to disable. |
 | `REACHY_MINI_INSTANCE_PATH` | Directory for this instance's data: long-term memory, user personalities and settings. Defaults to `conversation_app` beside the daemon's own config (`~/.config/reachy_mini` on Linux). Data written by an older version inside the installed package is copied over once. |
@@ -146,7 +146,7 @@ With `IDLE_MODE=routine`, once nobody has interacted for `IDLE_HOME_AFTER_S` (no
 
 - **Fidgets** every 30 to 180 s: a glance to the side, a look up or down, a curious tilt, a look round with the body, now and then a double glance. Each is a quick move out (at least 12° at 25°/s on average), a hold of 1.5 to 4 s, and a return to rest.
 - **Antenna twitches** every 12 to 45 s, never within 6 s of a fidget: one or both antennas flicked, a double flick or a swivel.
-- **Boredom** every 20 minutes of quiet: a silent `boredom1`, then a silent `boredom2`; at 60 minutes another bored move, the `tired1` yawn played quietly (the app decodes its sound and plays it at `IDLE_YAWN_VOLUME`, with the microphone held shut so it cannot be heard as the user), then a nap. A sound that cannot be decoded, or that would play over the conversation, is not played; the speech wobble is off while it plays. The robot does not doze off while a kitchen timer runs, so it is up when the timer rings; it dozes off once none does. If the last bored move is missing, the robot still dozes off.
+- **Boredom** every 20 minutes of quiet: a silent `boredom1`, then a silent `boredom2`; at 60 minutes another bored move, the `tired1` yawn played a bit quieter than the voice (the app decodes its sound and plays it at `IDLE_YAWN_VOLUME`, with the microphone held shut so it cannot be heard as the user), then a nap. A sound that cannot be decoded, or that would play over the conversation, is not played; the speech wobble is off while it plays. The robot does not doze off while a kitchen timer runs, so it is up when the timer rings; it dozes off once none does. If the last bored move is missing, the robot still dozes off.
 
 Nothing plays while the robot speaks, a response is under way or the user is heard, and listening, speaking or any other move cuts an idle move short. Nothing plays while napping either. The routine replaces upstream's random idle actions (a dance, emotion or head move every few minutes): apart from boredom, emotions come only from the conversation.
 
