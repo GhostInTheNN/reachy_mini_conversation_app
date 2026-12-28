@@ -63,6 +63,9 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         self.playback_ready = asyncio.Event()
         self.playback_ready.set()
         self.last_activity_time = time.monotonic()
+        # Set by the stream once start-up has settled (see LocalStream); the startup greeting waits for it.
+        # None: no stream holds it back.
+        self.greeting_gate: asyncio.Event | None = None
 
     def set_activity_observer(self, observer: Callable[[str], None] | None) -> None:
         """Attach or detach an activity observer. Pass None to clear."""

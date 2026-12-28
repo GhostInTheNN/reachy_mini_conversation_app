@@ -177,6 +177,8 @@ class LocalStream:
         # Audio heard while muted, kept briefly so an unmute can start a little in the past
         # (a wakeword service unmutes after the wakeword, by when the request has begun).
         self._muted_audio: deque[tuple[float, AudioFrame]] = deque()
+        # Opened STARTUP_GREETING_DELAY_S after the playback loop starts: the startup greeting waits for it.
+        self._greeting_gate = asyncio.Event()
         self._mic_reaches_handler = True  # the last frame went to the handler (see _close_mic_to_handler)
         self._preroll_from: float | None = None
         # Nap gate. Once an /rpc client (a wakeword service) mutes or unmutes the mic, it decides when the user
@@ -210,6 +212,7 @@ class LocalStream:
         """Set the active handler and wire LocalStream-owned helpers into it."""
         self.handler = handler
         self.handler._clear_queue = self.clear_audio_queue
+        self.handler.greeting_gate = self._greeting_gate
         self._inject_rfid_into_handler()
         self._attach_observers_to_handler()
 
@@ -1162,6 +1165,7 @@ class LocalStream:
                     return
                 self._audio_warming_up = False
                 self._tasks.append(asyncio.create_task(self.play_loop(), name="stream-play-loop"))
+                self._tasks.append(asyncio.create_task(self._open_greeting_gate(), name="greeting-gate"))
                 await asyncio.gather(*self._tasks)
             except asyncio.CancelledError:
                 logger.info("Tasks cancelled during shutdown")
@@ -1170,6 +1174,16 @@ class LocalStream:
                 await self.handler.shutdown()
 
         asyncio.run(runner())
+
+    async def _open_greeting_gate(self) -> None:
+        """Let the startup greeting go once start-up has settled: a while after playback is ready.
+
+        Playback is ready once the pipelines have started and the audio start-up config is applied. Start-up keeps
+        the CPU busy a few seconds more (camera, models, the daemon), and a greeting spoken then cut in and out.
+        """
+        await asyncio.sleep(config.STARTUP_GREETING_DELAY_S)
+        logger.debug("Start-up settled: the greeting may play")
+        self._greeting_gate.set()
 
     def close(self) -> None:
         """Stop the stream and underlying media pipelines.

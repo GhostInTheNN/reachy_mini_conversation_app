@@ -191,3 +191,16 @@ def test_idle_floors_allow_quick_robot_tests(monkeypatch: pytest.MonkeyPatch) ->
     config.refresh_runtime_config_from_env()
     assert (config.config.IDLE_FIDGET_MIN_S, config.config.IDLE_FIDGET_MAX_S) == (3.0, 8.0)
     assert config.config.IDLE_BOREDOM_STEP_MINUTES == 1.0
+
+
+def test_startup_greeting_delay_follows_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The greeting waits 5 s after playback is ready by default; a set value is read, a negative one ignored."""
+    monkeypatch.delenv("STARTUP_GREETING_DELAY_S", raising=False)
+    config.refresh_runtime_config_from_env()
+    assert config.config.STARTUP_GREETING_DELAY_S == 5.0
+    monkeypatch.setenv("STARTUP_GREETING_DELAY_S", "8")
+    config.refresh_runtime_config_from_env()
+    assert config.config.STARTUP_GREETING_DELAY_S == 8.0
+    monkeypatch.setenv("STARTUP_GREETING_DELAY_S", "-1")
+    config.refresh_runtime_config_from_env()
+    assert config.config.STARTUP_GREETING_DELAY_S == 5.0

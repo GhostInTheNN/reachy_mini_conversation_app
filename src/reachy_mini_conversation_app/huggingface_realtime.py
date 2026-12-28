@@ -92,6 +92,8 @@ _GESTURE_GAP_S: Final[float] = 0.15
 _NAP_WAKE_TIMEOUT_S: Final[float] = 8.0
 # A typed turn waits less: /rpc gives conversation.say 10 s in all.
 _SAY_WAKE_TIMEOUT_S: Final[float] = 4.0
+# The startup greeting waits at most this long for start-up to settle (LocalStream's greeting gate), then greets.
+_GREETING_MAX_WAIT_S: Final[float] = 30.0
 # Speech starts remembered per user item, to tell the turn that asked for a nap from the next one.
 _SPEECH_STARTS_KEPT: Final[int] = 16
 # A background announcement (a timer ending) waits this long at most for a session, and for the user to stop
@@ -365,6 +367,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_first_audio_at: float | None = None
         self._startup_greeting_sent = False
         self._greeting_item_id: str | None = None
+        # The greeting waiting for start-up to settle, and whether the user spoke or typed first this session.
+        self._greeting_task: asyncio.Task[None] | None = None
+        self._greeting_preempted = False
         self._in_flight_tool_calls: set[str] = set()
         self._tool_batch_needs_response = False
         # A result of the batch speaks through its own flow (an NFC tag write): no follow-up.
@@ -1126,6 +1131,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             raise ValueError("say: empty text")
         if not self.connection:
             raise RuntimeError("say: no active session")
+        self._greeting_preempted = True
         # A typed turn speaks to a napping robot like a spoken one: it gets up, then answers.
         await self._wake_from_nap("typed turn", timeout=_SAY_WAKE_TIMEOUT_S)
         # Shielded: the caller (/rpc, on a timeout) cancelling now must not leave the turn sent without its reply.
@@ -1206,6 +1212,28 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
         if "error" in result:
             logger.warning("Could not wake from the nap: %s", result["error"])
+
+    async def _greet_once_settled(self, gate: asyncio.Event) -> None:
+        """Greet once start-up has settled, or after ``_GREETING_MAX_WAIT_S`` at most, unless the moment passed.
+
+        At start-up the robot's CPU is busy (pipelines, models, the daemon), and the greeting's audio, fed with a
+        small lead, cut in and out. A user who spoke or typed first gets an answer instead, and a napping robot
+        stays quiet.
+        """
+        try:
+            await asyncio.wait_for(gate.wait(), _GREETING_MAX_WAIT_S)
+        except TimeoutError:
+            logger.warning("Start-up did not settle within %.0f s; greeting anyway", _GREETING_MAX_WAIT_S)
+        nap = self.deps.nap
+        if self._greeting_preempted or self.listening() or self.response_active():
+            logger.info("Skipping the startup greeting: the conversation has already started")
+            self._startup_greeting_sent = True
+            return
+        if nap is not None and nap.napping:
+            logger.info("Skipping the startup greeting: the robot is napping")
+            self._startup_greeting_sent = True
+            return
+        await self._send_startup_greeting_prompt()
 
     async def _send_startup_greeting_prompt(self) -> None:
         """Prompt the model to open the conversation once the session is ready."""
@@ -1809,12 +1837,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 # Start the response sender worker
                 response_sender_task = asyncio.create_task(self._response_sender_loop(), name="response-sender")
-                await self._send_startup_greeting_prompt()
+                self._greeting_preempted = False
+                gate = self.greeting_gate
+                if gate is None or gate.is_set():
+                    await self._send_startup_greeting_prompt()
+                elif not self._startup_greeting_sent:
+                    self._greeting_task = asyncio.create_task(self._greet_once_settled(gate), name="startup-greeting")
 
                 async for event in self.connection:
                     logger.debug("Realtime event: %s", event.type)
                     if event.type == "input_audio_buffer.speech_started":
                         self._mark_activity("user_speech_started")
+                        self._greeting_preempted = True
                         speech_item_id = getattr(event, "item_id", None)
                         if isinstance(speech_item_id, str):
                             if len(self._speech_started_at) >= _SPEECH_STARTS_KEPT:
@@ -2121,6 +2155,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._reset_listening()
                 self._active_response_id = None
                 self._audio_response_id = None
+                greeting_task, self._greeting_task = self._greeting_task, None
+                if greeting_task is not None:
+                    greeting_task.cancel()  # the next session greets, if this one did not
                 # Stop the response sender worker.
                 if response_sender_task is not None:
                     response_sender_task.cancel()

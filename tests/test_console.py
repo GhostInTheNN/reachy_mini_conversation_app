@@ -2378,3 +2378,19 @@ async def test_muting_the_mic_tells_the_handler_once_so_listening_cannot_stick()
     nap.mic_held = True  # the robot's own sound plays
     await _speak(stream)
     assert handler.mic_closed.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_the_greeting_gate_opens_a_while_after_playback_is_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every handler the stream installs waits on its gate, which opens STARTUP_GREETING_DELAY_S after playback."""
+    monkeypatch.setattr(config, "STARTUP_GREETING_DELAY_S", 0.05)
+    stream = LocalStream(MagicMock(), SimpleNamespace(media=SimpleNamespace(audio=None, backend=None)))
+    assert stream.handler.greeting_gate is stream._greeting_gate
+    stream._install_handler(MagicMock())
+    assert stream.handler.greeting_gate is stream._greeting_gate
+
+    opening = asyncio.create_task(stream._open_greeting_gate())
+    await asyncio.sleep(0.01)
+    assert not stream._greeting_gate.is_set()
+    await asyncio.wait_for(opening, 1.0)
+    assert stream._greeting_gate.is_set()

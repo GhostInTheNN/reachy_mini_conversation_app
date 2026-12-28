@@ -450,6 +450,8 @@ class Config:
     GESTURES_LEVEL = _env_gestures_level()
     # Face following (the head_tracking tool); false removes it everywhere.
     FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
+    # Seconds the startup greeting waits once playback is ready, for start-up to settle (see LocalStream).
+    STARTUP_GREETING_DELAY_S = _env_float("STARTUP_GREETING_DELAY_S", 5.0)
     # Idle behaviour (see IDLE_MODES and idle_routine.py); read at startup.
     IDLE_MODE = _env_idle_mode()
     IDLE_FIDGET_MIN_S = _env_at_least("IDLE_FIDGET_MIN_S", 30.0, IDLE_MIN_INTERVAL_S)
@@ -588,6 +590,7 @@ def refresh_runtime_config_from_env() -> None:
     config.GESTURES_ENABLED = _env_flag("GESTURES_ENABLED", default=True)
     config.GESTURES_LEVEL = _env_gestures_level()
     config.FACE_FOLLOWING_ENABLED = _env_flag(FACE_FOLLOWING_ENABLED_ENV, default=True)
+    config.STARTUP_GREETING_DELAY_S = _env_float("STARTUP_GREETING_DELAY_S", 5.0)
     config.IDLE_MODE = _env_idle_mode()
     config.IDLE_FIDGET_MIN_S = _env_at_least("IDLE_FIDGET_MIN_S", 30.0, IDLE_MIN_INTERVAL_S)
     config.IDLE_FIDGET_MAX_S = _env_float("IDLE_FIDGET_MAX_S", 180.0)
