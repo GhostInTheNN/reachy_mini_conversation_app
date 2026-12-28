@@ -2394,3 +2394,16 @@ async def test_the_greeting_gate_opens_a_while_after_playback_is_ready(monkeypat
     assert not stream._greeting_gate.is_set()
     await asyncio.wait_for(opening, 1.0)
     assert stream._greeting_gate.is_set()
+
+
+def test_a_short_effect_plays_at_once_and_in_full(
+    effect_stream: tuple[LocalStream, MagicMock, list[np.ndarray]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Effects bypass the reply's jitter buffer: a 0.2 s sound is pushed whole, straight away."""
+    stream, _handler, pushed = effect_stream
+    blip = (0.5 * np.sin(np.linspace(0.0, 20.0 * np.pi, 3200))).astype(np.float32)
+    monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: blip)
+    started = time.monotonic()
+    assert stream.play_effect("/sounds/blip.ogg", 1.0) == pytest.approx(0.2)
+    assert time.monotonic() - started < 0.5
+    assert len(pushed) == 1 and pushed[0].size == 3200

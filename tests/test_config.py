@@ -204,3 +204,13 @@ def test_startup_greeting_delay_follows_environment(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("STARTUP_GREETING_DELAY_S", "-1")
     config.refresh_runtime_config_from_env()
     assert config.config.STARTUP_GREETING_DELAY_S == 5.0
+
+
+def test_playback_prebuffer_follows_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second of reply audio is held by default; 0 turns the jitter buffer off."""
+    monkeypatch.delenv("PLAYBACK_PREBUFFER_S", raising=False)
+    config.refresh_runtime_config_from_env()
+    assert config.config.PLAYBACK_PREBUFFER_S == 1.0
+    monkeypatch.setenv("PLAYBACK_PREBUFFER_S", "0")
+    config.refresh_runtime_config_from_env()
+    assert config.config.PLAYBACK_PREBUFFER_S == 0.0

@@ -2380,7 +2380,9 @@ async def test_server_interrupt_discards_late_audio_but_allows_next_response(mon
     await handler._run_realtime_session()
     outputs = _drain(handler)
     frames = [item for item in outputs if isinstance(item, tuple)]
-    assert len(frames) == 2
+    # response-1's audio was still in the jitter buffer when the user spoke: dropped with the flush. Only
+    # response-2's plays.
+    assert len(frames) == 1
     assert not _messages(outputs)
     handler._clear_queue.assert_awaited_once()
     assert not handler._response_done_event.is_set()
@@ -2518,6 +2520,8 @@ def _gesture_handler(monkeypatch: Any, events: Any) -> tuple[HuggingFaceRealtime
     """Build a session handler whose gesture library matches every sentence to one two-second move."""
     monkeypatch.setattr(hf_mod.config, "GESTURES_ENABLED", True)
     monkeypatch.setattr(hf_mod.config, "GESTURES_LEVEL", "when_sure")
+    # Gesture timing on its own: the jitter buffer's delay is tested apart.
+    monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_S", 0.0)
     handler = _session_handler(monkeypatch, events)
     handler._clear_queue = AsyncMock()
     move = SimpleNamespace(duration=2.0, emotion_name="success1")
@@ -3326,3 +3330,135 @@ async def test_a_turn_before_a_dropped_session_still_counts_after_the_reconnect(
     await asyncio.sleep(0.02)
     await _end_session(second, task)
     assert _greetings(first, second) == 0
+
+
+# --- the jitter buffer for reply audio ------------------------------------------------------------------------------
+
+
+def _audio(seconds: float, response_id: str = "r1") -> _FakeEvent:
+    pcm = np.ones(int(round(seconds * HuggingFaceRealtimeHandler.SAMPLE_RATE)), dtype=np.int16)
+    return _FakeEvent("response.output_audio.delta", response_id=response_id, delta=base64.b64encode(pcm).decode())
+
+
+def _queued_seconds(handler: HuggingFaceRealtimeHandler) -> float:
+    return sum(item[1].size for item in handler.output_queue._queue if isinstance(item, tuple)) / handler.SAMPLE_RATE
+
+
+async def _buffer_session(monkeypatch: Any) -> tuple[HuggingFaceRealtimeHandler, _ScriptedConn, "asyncio.Task[None]"]:
+    monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_S", 1.0)
+    handler, conn, task = await _scripted_session(monkeypatch, lambda n, _kw: [])
+    return handler, conn, task
+
+
+@pytest.mark.asyncio
+async def test_a_slow_bursty_reply_is_held_until_a_second_of_it_has_come(monkeypatch: Any) -> None:
+    """Audio streamed slower than real time is held back, then released whole: it plays with no gap after that."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    for _ in range(4):  # 0.8 s of audio over about 0.12 s here, standing in for a slow stream
+        conn.push(_audio(0.2))
+        await asyncio.sleep(0.03)
+    await asyncio.sleep(0.02)
+    assert _queued_seconds(handler) == 0.0
+    assert handler.playback_pending_frames == 4  # under way, for the echo check and gestures
+    conn.push(_audio(0.2))
+    await _until(lambda: _queued_seconds(handler) > 0)
+    assert _queued_seconds(handler) == pytest.approx(1.0)  # all of it at once, in order
+    conn.push(_audio(0.2))  # later audio follows straight on: playback is well ahead
+    await _until(lambda: _queued_seconds(handler) == pytest.approx(1.2))
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_a_fast_reply_starts_as_soon_as_a_second_of_it_is_in(monkeypatch: Any) -> None:
+    """A stream well ahead of real time waits only for that second of audio to arrive: next to no delay."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    started = time.monotonic()
+    conn.push(_audio(0.6), _audio(0.6))
+    await _until(lambda: _queued_seconds(handler) > 0)
+    assert time.monotonic() - started < 0.2
+    assert _queued_seconds(handler) == pytest.approx(1.2)
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_shorter_than_the_prebuffer_plays_when_its_audio_is_done(monkeypatch: Any) -> None:
+    """A lone "Hello.": its audio is done before a second has come, and it plays then."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_audio(0.4))
+    await asyncio.sleep(0.05)
+    assert _queued_seconds(handler) == 0.0
+    conn.push(_FakeEvent("response.output_audio.done", response_id="r1"))
+    await _until(lambda: _queued_seconds(handler) == pytest.approx(0.4))
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_a_trickle_is_released_after_the_longest_wait(monkeypatch: Any) -> None:
+    """Audio that never adds up to the prebuffer is not held for ever."""
+    monkeypatch.setattr(hf_mod, "_PREBUFFER_MAX_WAIT_S", 0.05)
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_audio(0.1))
+    await _until(lambda: _queued_seconds(handler) == pytest.approx(0.1))
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_a_flush_during_the_prebuffer_drops_the_held_audio(monkeypatch: Any) -> None:
+    """The user barges in while the reply is held: none of it plays, now or when the reply ends."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    handler._clear_queue = AsyncMock(
+        side_effect=lambda: setattr(handler, "playback_epoch", handler.playback_epoch + 1)
+    )
+    conn.push(_audio(0.4))
+    await _until(lambda: handler._holding)
+    await handler._interrupt_playback()
+    conn.push(_FakeEvent("response.output_audio.done", response_id="r1"), _FakeEvent("response.done"))
+    await asyncio.sleep(0.05)
+    await _end_session(conn, task)
+    assert _queued_seconds(handler) == 0.0
+    assert not handler._held_audio
+
+
+@pytest.mark.asyncio
+async def test_audio_after_a_flush_is_not_held_with_the_audio_before_it(monkeypatch: Any) -> None:
+    """The player was flushed while audio was held: the held audio goes, and what comes next is not lost with it."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_audio(0.4))
+    await _until(lambda: handler._holding)
+    handler.playback_epoch += 1  # a flush of the player
+    handler.playback_pending_frames = 0
+    conn.push(_audio(0.2))
+    await asyncio.sleep(0.05)
+    conn.push(_FakeEvent("response.output_audio.done", response_id="r1"))
+    await _until(lambda: _queued_seconds(handler) == pytest.approx(0.2))
+    assert handler.playback_pending_frames == 1  # only the frame that will play is counted
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_playback_running_dry_mid_reply_buffers_again_briefly(monkeypatch: Any) -> None:
+    """The reply fell behind and everything sent has played: the next audio waits for 0.3 s more, not 1 s."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_audio(1.0))
+    await _until(lambda: _queued_seconds(handler) == pytest.approx(1.0))
+    _drain(handler)
+    handler.playback_pending_frames = 0  # played out, as the stream counts it
+    handler.playback_until = time.monotonic() - 0.01
+    conn.push(_audio(0.2))
+    await asyncio.sleep(0.05)
+    assert _queued_seconds(handler) == 0.0 and handler._held_target_s == pytest.approx(0.3)
+    conn.push(_audio(0.2))
+    await _until(lambda: _queued_seconds(handler) == pytest.approx(0.4))
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_gesture_waits_for_its_held_audio(monkeypatch: Any) -> None:
+    """A sentence's gesture is delayed by the wait its audio will have in the jitter buffer."""
+    monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_S", 1.0)
+    handler = _plain_handler()
+    assert handler._hold_remaining_s("r1") == pytest.approx(1.0)  # its audio has not begun: all of it
+    handler._buffered_response_id = "r1"
+    assert handler._hold_remaining_s("r1") == 0.0  # released, playing
+    monkeypatch.setattr(hf_mod.config, "PLAYBACK_PREBUFFER_S", 0.0)
+    assert handler._hold_remaining_s("r2") == 0.0  # no jitter buffer
