@@ -228,6 +228,7 @@ class LocalStream:
         # Sound effects queued after the reply's audio (queue_sound, queue_chime), by frame id, until they start
         # playing: the frame itself is kept, so its id cannot be reused by another frame meanwhile.
         self._queued_effects: dict[int, NDArray[np.int16]] = {}
+        self._effect_holds: list[asyncio.TimerHandle] = []  # microphone holds waiting for their sound to start
         if tool_deps is not None:
             tool_deps.sounds = self  # the play_sound tool and the handler's chime play through the stream
         self._install_handler(handler)
@@ -466,16 +467,26 @@ class LocalStream:
         return float(frame.size / sample_rate)
 
     def _effect_started(self, frame: object, sample_rate: int) -> None:
-        """Hold the microphone shut while a queued sound effect plays, from the moment it reaches the speaker."""
+        """Hold the microphone shut while a queued sound effect plays, from the moment the speaker starts it.
+
+        Called as its first part is pushed: that is ahead of its slot (a little when paced, by the rest of the
+        reply's audio when not), so the hold starts when the speaker gets to it. Until then the user can still
+        interrupt the reply; a flush (the interruption) cancels the hold with the sound.
+        """
         effect = self._queued_effects.pop(id(frame), None)
         if effect is None or effect is not frame:
             return
         nap = self._tool_deps.nap if self._tool_deps is not None else None
         if nap is None:
             return
-        # Its first part is pushed a little ahead of its slot, after what the speaker still has to play.
-        starts_in = max(0.0, self._playback_clock - time.monotonic())
-        nap.hold_mic_for(starts_in + effect.size / sample_rate)
+        seconds = effect.size / sample_rate
+        starts_in = self._playback_clock - time.monotonic()  # the clock is still at the end of what plays before it
+        if starts_in <= 0.0:
+            nap.hold_mic_for(seconds)
+            return
+        loop = asyncio.get_running_loop()
+        self._effect_holds = [hold for hold in self._effect_holds if hold.when() > loop.time()]  # not run yet
+        self._effect_holds.append(loop.call_later(starts_in, nap.hold_mic_for, seconds))
 
     async def _push_effect(
         self, samples: NDArray[np.float32], sample_rate: int, abandoned: threading.Event | None = None
@@ -1330,6 +1341,9 @@ class LocalStream:
             handler.playback_ready.clear()
             self._drain_output_queue()
             self._queued_effects.clear()  # dropped with the rest
+            for hold in self._effect_holds:
+                hold.cancel()  # their sounds will not play
+            self._effect_holds.clear()
             audio = self._robot.media.audio
             try:
                 if audio is not None:

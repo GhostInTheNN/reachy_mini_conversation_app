@@ -222,25 +222,35 @@ async def test_the_chime_is_queued_as_loud_as_the_voice() -> None:
 async def test_a_queued_sound_plays_after_the_speech_and_holds_the_mic_only_then(
     monkeypatch: pytest.MonkeyPatch, paced: bool
 ) -> None:
-    """Speech, then the sound: pushed in that order through the playback clock; the mic is held from the sound on."""
+    """Speech, then the sound: pushed in that order through the playback clock; the mic is held once the sound starts.
+
+    Paced or not (when not, everything is pushed at once), the user can interrupt the speech before it.
+    """
     monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: np.full(1600, 0.5, dtype=np.float32))
     stream, handler, pushed, nap = _stream()
+    held_at: list[float] = []
+    nap.hold_mic_for.side_effect = lambda seconds: held_at.append(time.monotonic()) or nap.holds.append((0, seconds))
     handler.paced_playback = paced
-    _speak(handler, 0.2)
+    _speak(handler, 0.3)
     await stream.queue_sound("/sounds/count.wav", 1.0)
     started = time.monotonic()
     await _play_out(stream, handler)
+    await _until_held(held_at)
 
-    speech_pushes = 1 if not paced else 10  # 20 ms chunks when paced
-    assert sum(chunk.size for chunk in pushed) == 3200 + 1600
-    assert float(np.max(np.abs(np.concatenate(pushed)[3200:]))) == pytest.approx(EFFECT_VOICE_PEAK, rel=1e-3)
+    assert sum(chunk.size for chunk in pushed) == 4800 + 1600
+    assert float(np.max(np.abs(np.concatenate(pushed)[4800:]))) == pytest.approx(EFFECT_VOICE_PEAK, rel=1e-3)
     assert len(nap.holds) == 1
-    pushes_before_hold, held_for = nap.holds[0]
-    assert pushes_before_hold == speech_pushes + 1  # right after the sound's first push, not during the speech
-    assert 0.1 <= held_for <= 0.4  # the sound (0.1 s), and whatever the speaker still had ahead of it
-    assert stream._playback_clock >= started + 0.3  # the clock ran past the speech and the sound
+    assert held_at[0] - started == pytest.approx(0.3, abs=0.08)  # when the speech has played, not before
+    assert nap.holds[0][1] == pytest.approx(0.1)  # for the sound's length
+    assert stream._playback_clock >= started + 0.4  # the clock ran past the speech and the sound
     assert handler.playback_until == pytest.approx(stream._playback_clock + 0.1)
     assert stream._queued_effects == {}
+
+
+async def _until_held(held_at: list[float], timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not held_at and time.monotonic() < deadline:
+        await asyncio.sleep(0.005)
 
 
 @pytest.mark.asyncio
@@ -256,6 +266,23 @@ async def test_a_barge_in_drops_a_queued_sound(monkeypatch: pytest.MonkeyPatch) 
     await _play_out(stream, handler)
     assert pushed == []
     nap.hold_mic_for.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_after_the_sound_was_pushed_cancels_its_mic_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unpaced, the sound is pushed with the speech and its hold waits for it; an interruption first cancels both."""
+    monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: np.full(1600, 0.5, dtype=np.float32))
+    stream, handler, pushed, nap = _stream()
+    _speak(handler, 0.3)
+    await stream.queue_sound("/sounds/count.wav", 1.0)
+    await _play_out(stream, handler)
+    assert sum(chunk.size for chunk in pushed) == 4800 + 1600  # all with the SDK, the sound not yet audible
+    assert len(stream._effect_holds) == 1
+    await stream.clear_audio_queue()  # the user speaks: the SDK's queue is flushed, the sound with it
+    stream._robot.media.audio.clear_player.assert_called_once()
+    await asyncio.sleep(0.45)
+    nap.hold_mic_for.assert_not_called()
+    assert stream._effect_holds == []
 
 
 @pytest.mark.asyncio
