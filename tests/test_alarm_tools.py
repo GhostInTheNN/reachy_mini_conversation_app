@@ -235,6 +235,7 @@ async def test_cancel_by_label_by_time_or_by_id(tmp_path: Path) -> None:
     done = await cancel(deps, which="mum")
     assert done["status"] == "cancelled" and done["cancelled"]["id"] == "r3"
     assert (await cancel(deps, which="a2"))["cancelled"]["label"] == "work"
+    await deps.alarms.saved()
     assert [entry.id for entry in AlarmClock(tmp_path / "alarms.json").entries()] == ["a1"]
 
 

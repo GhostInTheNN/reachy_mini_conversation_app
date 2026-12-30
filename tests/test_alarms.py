@@ -18,6 +18,7 @@ from reachy_mini_conversation_app.alarms import (
     EVERY_DAY,
     Entry,
     AlarmClock,
+    AlarmStore,
     wall_time,
     parse_clock,
     parse_repeat,
@@ -93,8 +94,9 @@ def _clock(tmp_path: Path, now: str = "2026-12-29 06:00", nap: Any = None) -> tu
 
 
 async def _settle(alarm_clock: AlarmClock) -> None:
-    """Wait for everything firing to finish."""
+    """Wait for everything firing to finish, and for the file to be written."""
     await asyncio.wait_for(asyncio.gather(*list(alarm_clock._firing)), 5.0)
+    await alarm_clock.saved()
 
 
 async def _until(condition: Any, timeout: float = 3.0) -> None:
@@ -363,6 +365,52 @@ def test_the_number_of_alarms_is_capped(tmp_path: Path, monkeypatch: pytest.Monk
     assert "cancel one" in str(alarm_clock.add_reminder(_local("2026-12-29 20:00"), "c"))
 
 
+@pytest.mark.asyncio
+async def test_the_file_is_written_off_the_event_loop_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the loop, a change returns at once: one writer thread writes the latest state, never an older one after it."""
+    written: list[tuple[str, list[str]]] = []
+    release = threading.Event()
+    write = AlarmStore._write
+
+    def slow_write(path: Path, payload: dict[str, Any]) -> None:
+        release.wait(5.0)
+        written.append((threading.current_thread().name, [entry["id"] for entry in payload["entries"]]))
+        write(path, payload)
+
+    monkeypatch.setattr(AlarmStore, "_write", staticmethod(slow_write))
+    alarm_clock, _wall, _announcer = _clock(tmp_path)
+    alarm_clock.add_reminder(_local("2026-12-29 18:00"), "one")
+    await asyncio.sleep(0.02)  # the first write is under way, held up on the disk
+    alarm_clock.add_reminder(_local("2026-12-29 19:00"), "two")
+    alarm_clock.add_reminder(_local("2026-12-29 20:00"), "three")
+    assert written == []  # nothing blocked the loop
+    release.set()
+    await alarm_clock.saved()
+    assert [ids for _thread, ids in written] == [["r1"], ["r1", "r2", "r3"]]  # the two later changes in one write
+    assert all(thread != threading.current_thread().name for thread, _ids in written)
+    assert [entry["id"] for entry in _stored(tmp_path)["entries"]] == ["r1", "r2", "r3"]
+
+
+def test_a_late_snapshot_never_undoes_a_newer_one(tmp_path: Path) -> None:
+    """Snapshots are numbered: one that reaches the disk after a newer one is skipped."""
+    store = AlarmStore(tmp_path / "alarms.json")
+    store.write(2, {"version": 1, "next_id": 3, "entries": []})
+    store.write(1, {"version": 1, "next_id": 2, "entries": [{"id": "r1"}]})
+    assert _stored(tmp_path)["next_id"] == 3
+
+
+@pytest.mark.asyncio
+async def test_closing_writes_what_is_not_on_disk_yet(tmp_path: Path) -> None:
+    """The app stops right after a change, before the writer ran: close() writes it."""
+    alarm_clock, _wall, _announcer = _clock(tmp_path)
+    alarm_clock.add_reminder(_local("2026-12-29 18:00"), "call mum")
+    assert not (tmp_path / "alarms.json").exists()
+    alarm_clock.close()
+    assert [entry["id"] for entry in _stored(tmp_path)["entries"]] == ["r1"]
+
+
 # --- firing -------------------------------------------------------------------------------------------------------
 
 
@@ -450,6 +498,7 @@ async def test_a_repeating_alarm_is_rescheduled_as_it_rings(tmp_path: Path) -> N
     wall.set("2027-01-01 07:00")
     alarm_clock._fire_due(wall.now)
     assert alarm.due == _local("2027-01-04 07:00")
+    await alarm_clock.saved()
     assert _stored(tmp_path)["entries"][0]["due"] == _local("2027-01-04 07:00").isoformat()
     await _until(lambda: alarm_clock.ringing() is alarm)
     alarm_clock.stop()
@@ -767,6 +816,7 @@ async def test_a_repeating_alarm_follows_a_new_time_zone_after_a_restart(
     """Moved to another zone between runs: the 07:00 alarm rings at 07:00 there."""
     first, wall, _announcer = _clock(tmp_path)
     first.add_alarm(_local("2026-12-29 07:00"), "", (7, 0), EVERY_DAY)
+    await first.saved()
     monkeypatch.setenv("TZ", "Europe/Paris")
     second = AlarmClock(tmp_path / "alarms.json", now=wall)
     second._catch_up()
@@ -970,6 +1020,7 @@ async def test_a_one_off_stays_in_the_file_until_it_has_been_said(tmp_path: Path
     alarm_clock.add_reminder(_local("2026-12-29 07:00"), "stretch")
     wall.set("2026-12-29 07:00")
     alarm_clock._fire_due(wall.now)
+    await alarm_clock.saved()
     stored = _stored(tmp_path)["entries"]
     assert [(entry["id"], entry["firing"]) for entry in stored] == [("r1", _local("2026-12-29 07:00").isoformat())]
     assert alarm_clock.describe(alarm_clock.entries()[0])["status"] == "going off now"

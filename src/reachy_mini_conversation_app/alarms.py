@@ -1,8 +1,9 @@
 """Alarms and reminders: kept on disk, announced out loud when due; an alarm rings until it is stopped or snoozed.
 
 They are kept in ``alarms.json`` in the instance directory, rewritten whole on every change (a temporary file
-renamed over it), so they survive a restart of the app and a write cut short leaves the last good file. Without an
-instance directory they live in memory only.
+renamed over it), so they survive a restart of the app and a write cut short leaves the last good file. The writes
+wait on the disk, so they run off the event loop, one at a time and in order; ``close`` writes any still pending.
+Without an instance directory they live in memory only.
 
 Times are the robot's local time (``TZ``, else the system's zone; see local_time.py), resolved through zoneinfo
 when needed: a repeating alarm keeps its wall time ("07:00 on weekdays") and each next ring is computed from it, so
@@ -40,6 +41,7 @@ import json
 import time
 import asyncio
 import logging
+import threading
 from typing import Any, Callable, Iterable, Awaitable
 from pathlib import Path
 from datetime import UTC, date, tzinfo, datetime, timedelta
@@ -358,11 +360,13 @@ class Entry:
 
 
 class AlarmStore:
-    """The alarms file: read once at start, rewritten whole on every change."""
+    """The alarms file: read once at start, rewritten whole on every change; written from any thread."""
 
     def __init__(self, path: Path | None) -> None:
         """Keep the alarms in ``path``; None keeps them in memory only."""
         self.path = path
+        self._lock = threading.Lock()
+        self._written = 0  # the number of the last snapshot written
 
     def load(self) -> tuple[list[Entry], int]:
         """Return the entries kept and the next id number; none from a missing or unreadable file (set aside)."""
@@ -394,16 +398,32 @@ class AlarmStore:
             next_id = 1
         return entries, max([next_id, *(number + 1 for number in numbers)])
 
-    def save(self, entries: Iterable[Entry], next_id: int) -> None:
-        """Write the entries: to a temporary file first, renamed over the file, so a crash leaves the last good one."""
-        path = self.path
-        if path is None:
-            return
-        payload = {
+    @staticmethod
+    def snapshot(entries: Iterable[Entry], next_id: int) -> dict[str, Any]:
+        """Return the entries as written to the file, taken now (the entries may change before it is written)."""
+        return {
             "version": ALARMS_FILE_VERSION,
             "next_id": next_id,
             "entries": [entry.to_json() for entry in entries],
         }
+
+    def write(self, number: int, payload: dict[str, Any]) -> None:
+        """Write snapshot ``number``, unless a later one is written already: to a temporary file renamed over it.
+
+        Blocks on the disk (it syncs the file, so a crash or power cut leaves the last good one): keep it off the
+        event loop. Writes are serialized, and snapshots are numbered so one that comes late never undoes a newer.
+        """
+        path = self.path
+        if path is None:
+            return
+        with self._lock:
+            if number <= self._written:
+                return
+            self._written = number
+            self._write(path, payload)
+
+    @staticmethod
+    def _write(path: Path, payload: dict[str, Any]) -> None:
         temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -449,6 +469,10 @@ class AlarmClock:
         self._retry_after: dict[str, float] = {}  # a one-off not said yet is tried again then (time.monotonic())
         self._active_until = float("-inf")
         self._loop: asyncio.AbstractEventLoop | None = None  # the loop ``run`` runs on
+        # Saving: each change takes a numbered snapshot, written in order off the event loop by one writer task.
+        self._snapshots = 0
+        self._unsaved: tuple[int, dict[str, Any]] | None = None
+        self._writer: asyncio.Task[None] | None = None
         self._closed = False  # the app is stopping: nothing fires, wakes the robot or rings from now on
         if path is None:
             logger.warning("No instance directory: alarms and reminders are kept in memory only")
@@ -579,12 +603,18 @@ class AlarmClock:
 
         A ring under way stops at once, and an item waiting its turn or for quiet gives up. Call it first when the
         app stops, before the robot is parked or put to sleep, so an alarm due meanwhile cannot get it up again.
+        Changes not on disk yet are written before it returns (again on a second call: the last ones).
         """
-        if self._closed:
-            return
-        self._closed = True
-        logger.info("Alarm clock closed: no alarm or reminder goes off until the app starts again")
-        self._on_loop(self._stop_ringing)
+        if not self._closed:
+            self._closed = True
+            logger.info("Alarm clock closed: no alarm or reminder goes off until the app starts again")
+            self._on_loop(self._stop_ringing)
+        self._flush()
+
+    async def saved(self) -> None:
+        """Wait until the changes so far are on disk."""
+        while (writer := self._writer) is not None and not writer.done():
+            await asyncio.shield(writer)
 
     # --- the scheduler ---
 
@@ -970,4 +1000,25 @@ class AlarmClock:
             call()
 
     def _save(self) -> None:
-        self._store.save(self.entries(), self._next_id)
+        """Save the entries as they are now: off the event loop when on it (the write waits on the disk), else now."""
+        self._snapshots += 1
+        self._unsaved = (self._snapshots, self._store.snapshot(self.entries(), self._next_id))
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._flush()
+            return
+        if self._writer is None or self._writer.done():
+            self._writer = loop.create_task(self._write_out(), name="alarm-store")
+
+    async def _write_out(self) -> None:
+        """Write the latest snapshot until none is left: one write at a time, so they land in order."""
+        while (snapshot := self._unsaved) is not None:
+            self._unsaved = None
+            await asyncio.to_thread(self._store.write, *snapshot)
+
+    def _flush(self) -> None:
+        """Write the snapshot not written yet, if any, here and now; from any thread."""
+        snapshot, self._unsaved = self._unsaved, None
+        if snapshot is not None:
+            self._store.write(*snapshot)
