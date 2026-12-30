@@ -48,6 +48,9 @@ class ToolDependencies:
     nap: Any | None = None
     # TimerBoard from timers.py: the app's kitchen timers. None where the runtime has none.
     timers: Any | None = None
+    # AlarmClock from alarms.py: alarms and reminders, kept on disk. None where the runtime has none (or ALARMS_ENABLED
+    # is false).
+    alarms: Any | None = None
     # LocalStream from console.py: plays sound effects in turn with the reply's audio (queue_sound, queue_chime).
     # Injected at runtime by console.py; None where nothing plays them.
     sounds: Any | None = None

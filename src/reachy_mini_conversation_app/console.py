@@ -354,10 +354,16 @@ class LocalStream:
         """Return when someone last interacted with the robot (``time.monotonic()``).
 
         Conversation activity, speech heard by local detection, or a fresh /rpc unmute (a wakeword); not one
-        during the robot's own sounds, which can set the wakeword off. Raw sound in the room does not count.
+        during the robot's own sounds, which can set the wakeword off. Raw sound in the room does not count. An alarm
+        or reminder going off does.
         """
         handler = self.handler
-        return max(handler.last_activity_time, handler.last_local_speech_at or 0.0, self._fresh_unmute_at or 0.0)
+        alarms = self._tool_deps.alarms if self._tool_deps is not None else None
+        # An alarm or reminder going off counts too: the robot does not fidget or doze off while an alarm rings.
+        alarm_at = alarms.last_active_at() if alarms is not None else 0.0
+        return max(
+            handler.last_activity_time, handler.last_local_speech_at or 0.0, self._fresh_unmute_at or 0.0, alarm_at
+        )
 
     def conversation_busy(self) -> bool:
         """Return True while the robot speaks, a response is under way, or the user is heard speaking."""
@@ -1241,6 +1247,10 @@ class LocalStream:
                 self._audio_warming_up = False
                 self._tasks.append(asyncio.create_task(self.play_loop(), name="stream-play-loop"))
                 self._tasks.append(asyncio.create_task(self._open_greeting_gate(), name="greeting-gate"))
+                alarms = self._tool_deps.alarms if self._tool_deps is not None else None
+                if alarms is not None:
+                    # Once playback runs: an alarm missed while the app was down chimes and is announced.
+                    self._tasks.append(asyncio.create_task(alarms.run(self.conversation_busy), name="alarm-clock"))
                 await asyncio.gather(*self._tasks)
             except asyncio.CancelledError:
                 logger.info("Tasks cancelled during shutdown")

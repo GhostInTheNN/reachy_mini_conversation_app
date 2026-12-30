@@ -125,8 +125,12 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 | `IDLE_YAWN_VOLUME` | Loudness of the yawn's sound relative to the robot's voice, from `0` (silent) to `1` (as loud): its peak is scaled to that of the voice, however loud the file is. Default `0.6`, clearly audible but a bit quieter than the voice. |
 | `IDLE_AUTO_NAP` | Doze off (yawn, then nap) after the last boredom stage. Default `true`. |
 | `SOUND_EFFECT_VOLUME` | Loudness of the sound effects the model plays with the `play_sound` tool (the SDK's own sounds: `confused`, `impatient`, `ta_da`, `count`, `wake_up`, `go_to_sleep`), relative to the robot's voice, from `0` (off) to `1` (as loud). A sound plays after what the robot is saying, never over it, with the microphone held shut meanwhile so it cannot be heard as the user; an interruption drops it with the reply. Default `0.6`. |
+| `ALARMS_ENABLED` | Alarms and reminders (see [Alarms and reminders](#alarms-and-reminders)). Default `true`; `false` removes their tools whatever the personality lists. |
+| `ALARM_RING_MAX_S` | Seconds an unanswered alarm keeps ringing (a chime and a few words every 12 s) before it stops on its own. Default `60`, at least `10`. |
+| `ALARM_SNOOZE_MIN` | Minutes an alarm is snoozed for when the user does not say how long. Default `9`, at least `1`. |
+| `REMINDER_MISSED_GRACE_MIN` | Minutes late an alarm or reminder is still announced (as missed) when it came due while the app was not running; older ones are dropped with a log line. Default `60`. |
 | `REACHY_MINI_APP_TIMEOUT_MINUTES` | Minutes of inactivity before Reachy goes to sleep and the app stops. Defaults to `1440` (one day); set to `0` to disable. |
-| `REACHY_MINI_INSTANCE_PATH` | Directory for this instance's data: long-term memory, user personalities and settings. Defaults to `conversation_app` beside the daemon's own config (`~/.config/reachy_mini` on Linux). Data written by an older version inside the installed package is copied over once. |
+| `REACHY_MINI_INSTANCE_PATH` | Directory for this instance's data: long-term memory, user personalities, settings, alarms and reminders. Defaults to `conversation_app` beside the daemon's own config (`~/.config/reachy_mini` on Linux). Data written by an older version inside the installed package is copied over once. |
 | `REACHY_MINI_MEMORY_ENABLED` | Long-term memory. When `false`, remembered facts stay on disk but are not injected into the prompt, and the `remember` / `forget` tools decline. Defaults to `true`. |
 | `REACHY_MINI_CAMERA_ENABLED` | Camera tool. `--no-camera` forces it off regardless. Defaults to `true`. |
 
@@ -150,9 +154,15 @@ With `IDLE_MODE=routine`, once nobody has interacted for `IDLE_HOME_AFTER_S` (no
 
 - **Fidgets** every 30 to 180 s: a glance to the side, a look up or down, a curious tilt, a look round with the body, now and then a double glance. Each is a quick move out (at least 12° at 25°/s on average), a hold of 1.5 to 4 s, and a return to rest.
 - **Antenna twitches** every 12 to 45 s, never within 6 s of a fidget: one or both antennas flicked, a double flick or a swivel.
-- **Boredom** every 20 minutes of quiet: a silent `boredom1`, then a silent `boredom2`; at 60 minutes another bored move, the `tired1` yawn played a bit quieter than the voice (the app decodes its sound and plays it at `IDLE_YAWN_VOLUME`, with the microphone held shut so it cannot be heard as the user), then a nap. A sound that cannot be decoded, or that would play over the conversation, is not played; the speech wobble is off while it plays. The robot does not doze off while a kitchen timer runs, so it is up when the timer rings; it dozes off once none does. If the last bored move is missing, the robot still dozes off.
+- **Boredom** every 20 minutes of quiet: a silent `boredom1`, then a silent `boredom2`; at 60 minutes another bored move, the `tired1` yawn played a bit quieter than the voice (the app decodes its sound and plays it at `IDLE_YAWN_VOLUME`, with the microphone held shut so it cannot be heard as the user), then a nap. A sound that cannot be decoded, or that would play over the conversation, is not played; the speech wobble is off while it plays. The robot does not doze off while a kitchen timer runs, so it is up when the timer rings; it dozes off once none does. An alarm or reminder gets it up from a nap itself. If the last bored move is missing, the robot still dozes off.
 
 Nothing plays while the robot speaks, a response is under way or the user is heard, and listening, speaking or any other move cuts an idle move short. Nothing plays while napping either. The routine replaces upstream's random idle actions (a dance, emotion or head move every few minutes): apart from boredom, emotions come only from the conversation.
+
+### Alarms and reminders
+
+The model sets them with `set_alarm` (a time of day, once or repeating daily, on weekdays, weekends or chosen days) and `set_reminder` (at a time, or after a delay), lists them with `list_alarms_and_reminders` and removes them with `cancel_alarm_or_reminder`. They are kept in `alarms.json` in the instance directory, so they survive a restart. Times are the robot's local time (`TZ`, else the system's zone): a repeating alarm keeps its wall time across daylight saving changes.
+
+When one comes due, the robot waits for the conversation turn under way to end (30 s at most), gets up if it is napping (the usual wake-up, the only move an alarm makes), plays a chime and says it. A reminder is said once. An alarm chimes and is announced again every 12 s, after each reply and while nobody speaks, until the user says stop (`stop_alarm`) or snooze (`snooze_alarm`, `ALARM_SNOOZE_MIN` minutes unless they say), or for `ALARM_RING_MAX_S`; a repeating alarm then rings on its next day. While one goes off it counts as interaction: the idle routine neither fidgets nor dozes off. Something missed while the app was not running is announced once, as missed, if it is less than `REMINDER_MISSED_GRACE_MIN` late; a repeating alarm just rings next time. Kitchen timers play the same chime when they end.
 
 ### Hugging Face Connection Modes
 

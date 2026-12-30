@@ -735,8 +735,12 @@ class AlarmClock:
             logger.info("Alarm %s rang for %.0f s unanswered; it stops", entry.id, config.ALARM_RING_MAX_S)
 
     def _stop_ringing(self) -> None:
+        """Stop the ring now: its rounds end, and it no longer counts as ringing (a second "stop" finds none)."""
         if self._ring_stop is not None:
             self._ring_stop.set()
+        if self._ringing is not None:
+            self._last_rung = (self._ringing, time.monotonic())
+        self._ringing = None
 
     async def _announce(self, text: str, still_wanted: Callable[[], bool]) -> bool:
         """Have the conversation say ``text`` after the chime; the handler that took over tries if one did."""

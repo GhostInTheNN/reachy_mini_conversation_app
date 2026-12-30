@@ -121,6 +121,7 @@ def run(
     start_import_warmup()
     # Putting these dependencies here makes the dashboard faster to load when the conversation app is installed
     from reachy_mini_conversation_app.moves import MovementManager
+    from reachy_mini_conversation_app.alarms import ALARMS_FILE_NAME, AlarmClock
     from reachy_mini_conversation_app.config import (
         HF_LOCAL_CONNECTION_MODE,
         config,
@@ -203,12 +204,19 @@ def run(
     nap_controller = NapController(robot, movement_manager)
     # Kitchen timers outlast the realtime session (they run on the app's loop), not the app.
     timer_board = TimerBoard()
+    # Alarms and reminders are kept in the instance directory, so they outlast the app; they wake the robot safely.
+    alarm_clock = (
+        AlarmClock(Path(instance_path) / ALARMS_FILE_NAME if instance_path else None, nap_controller)
+        if config.ALARMS_ENABLED
+        else None
+    )
 
     deps = ToolDependencies(
         reachy_mini=robot,
         movement_manager=movement_manager,
         nap=nap_controller,
         timers=timer_board,
+        alarms=alarm_clock,
         instance_path=instance_path,
         # --no-camera is a hard off; otherwise the persisted vision.* switch decides.
         camera_enabled=not args.no_camera and config.CAMERA_ENABLED,

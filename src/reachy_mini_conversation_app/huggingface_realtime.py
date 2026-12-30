@@ -440,9 +440,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         self._nfc_retry_task: asyncio.Task[None] | None = None
         self._nfc_watchdog_task: asyncio.Task[None] | None = None
-        # Timers that end are announced by the handler in charge, this one from now on.
+        # Timers that end, alarms and reminders are announced by the handler in charge, this one from now on.
         if deps.timers is not None:
             deps.timers.set_announcer(self.announce)
+        if deps.alarms is not None:
+            deps.alarms.set_announcer(self.announce)
         self._session_restart_requested = False
         # True from a successful tag write until the switch: blocks new responses.
         self._nfc_transition: bool = False
@@ -1276,7 +1278,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     async def announce(
         self, text: str, still_wanted: Callable[[], bool] = lambda: True, *, chime: bool = False
     ) -> bool:
-        """Have the robot tell the user about a background event (a timer ending) on its own, out loud.
+        """Have the robot tell the user about a background event (a timer ending, an alarm) on its own, out loud.
 
         Waits for a session (and the end of an NFC personality switch), for the user to stop speaking and for the
         reply in progress, then adds the event to the conversation and asks for a reply; with ``chime``, the chime
@@ -1320,7 +1322,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         return True
 
     async def _ring_chime(self) -> None:
-        """Ring the chime of a timer through the stream's playback path, ahead of the announcement."""
+        """Ring the chime of a timer or alarm through the stream's playback path, ahead of the announcement."""
         sounds = self.deps.sounds
         if sounds is None:
             return
@@ -1330,9 +1332,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             logger.warning("Could not ring the chime: %s", e)
 
     def _announcer_replaced(self) -> bool:
-        """Return True once a newer handler announces the timers (this one was replaced)."""
-        timers = self.deps.timers
-        return timers is not None and not timers.announces_with(self.announce)
+        """Return True once a newer handler announces the timers and alarms (this one was replaced)."""
+        boards = (self.deps.timers, self.deps.alarms)
+        return any(board is not None and not board.announces_with(self.announce) for board in boards)
 
     async def _wake_from_nap(self, reason: str, timeout: float = _NAP_WAKE_TIMEOUT_S) -> None:
         """Get a napping robot up before it answers; waits at most ``timeout``, then answers anyway."""

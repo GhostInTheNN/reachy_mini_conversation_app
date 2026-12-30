@@ -1,0 +1,52 @@
+import logging
+from typing import Any, Dict
+
+import numpy as np
+
+from reachy_mini_conversation_app.config import config
+from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
+
+
+logger = logging.getLogger(__name__)
+
+MAX_SNOOZE_MINUTES = 60.0
+
+
+class SnoozeAlarm(Tool):
+    """Silence the ringing alarm and have it ring again a few minutes later."""
+
+    name = "snooze_alarm"
+    description = (
+        "Snooze the alarm that is ringing (or just stopped ringing): it goes quiet and rings again after some "
+        "minutes. Use it when the user says 'snooze' or 'five more minutes' while an alarm rings. Leave minutes out "
+        f"for the usual snooze (up to {MAX_SNOOZE_MINUTES:.0f})."
+    )
+    parameters_schema = {
+        "type": "object",
+        "properties": {
+            "minutes": {
+                "type": "number",
+                "minimum": 1,
+                "maximum": MAX_SNOOZE_MINUTES,
+                "description": "How long to snooze, in minutes. Optional.",
+            },
+        },
+        "required": [],
+    }
+
+    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
+        """Snooze the ringing alarm."""
+        minutes = kwargs.get("minutes")
+        logger.info("Tool call: snooze_alarm minutes=%s", minutes)
+        if deps.alarms is None:
+            return {"error": "alarms are turned off in this runtime"}
+        if minutes is None:
+            minutes = config.ALARM_SNOOZE_MIN
+        if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not np.isfinite(minutes):
+            return {"error": "minutes must be a number"}
+        if not 1 <= minutes <= MAX_SNOOZE_MINUTES:
+            return {"error": f"a snooze lasts from 1 to {MAX_SNOOZE_MINUTES:.0f} minutes"}
+        alarm = deps.alarms.snooze(float(minutes))
+        if isinstance(alarm, str):
+            return {"status": alarm}
+        return {**deps.alarms.describe(alarm), "status": "snoozed"}
