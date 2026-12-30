@@ -209,6 +209,23 @@ def test_tool_times_resolve_to_the_next_instant(time_text: str, day: str | None,
 
 
 @pytest.mark.parametrize(
+    ("day", "now", "expected"),
+    [
+        ("next friday", "2027-01-01 06:00", "2027-01-08 07:00"),  # said on a Friday: a week away
+        ("next friday", "2027-01-01 08:00", "2027-01-08 07:00"),
+        ("friday", "2027-01-01 06:00", "2027-01-01 07:00"),  # plain: today, still ahead
+        ("this friday", "2027-01-01 06:00", "2027-01-01 07:00"),
+        ("next saturday", "2027-01-01 06:00", "2027-01-02 07:00"),  # another day: its next one
+        ("next friday", "2026-12-29 06:00", "2027-01-01 07:00"),
+    ],
+)
+def test_next_weekday_said_on_that_day_is_a_week_away(day: str, now: str, expected: str) -> None:
+    """On a Friday, "next Friday" means the Friday after, even before that time; other days are unchanged."""
+    at, _clock = resolve_time("07:00", day, _local(now), NEW_YORK)
+    assert at == _local(expected)
+
+
+@pytest.mark.parametrize(
     ("time_text", "day", "message"),
     [
         ("07:00", "today", "already passed"),

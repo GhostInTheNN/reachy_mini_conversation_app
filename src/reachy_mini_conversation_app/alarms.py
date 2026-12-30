@@ -241,7 +241,10 @@ def next_occurrence(clock: tuple[int, int], days: Iterable[int], zone: tzinfo, a
 
 
 def _parse_day(text: str, clock: tuple[int, int], now: datetime, zone: tzinfo) -> datetime:
-    """Return when ``clock`` falls on the day ``text`` names: today, tomorrow, a weekday (the next one) or a date."""
+    """Return when ``clock`` falls on the day ``text`` names: today, tomorrow, a weekday (the next one) or a date.
+
+    A weekday is the next time it comes round, today included; but "next Friday" said on a Friday is a week away.
+    """
     raw = text.strip().lower()
     today = now.astimezone(zone).date()
     if raw in ("today", "tonight", "this evening", "this morning", "this afternoon"):
@@ -250,6 +253,9 @@ def _parse_day(text: str, clock: tuple[int, int], now: datetime, zone: tzinfo) -
         return wall_time(today + timedelta(days=1), clock, zone)
     weekday = _weekday(raw.removeprefix("next ").removeprefix("this ").strip())
     if weekday is not None:
+        if raw.startswith("next ") and weekday == today.weekday():
+            # "Next Friday" said on a Friday is a week away, even before that time today ("Friday" is today).
+            return wall_time(today + timedelta(days=7), clock, zone)
         return next_occurrence(clock, (weekday,), zone, now)
     try:
         named = date.fromisoformat(raw)
