@@ -161,11 +161,25 @@ GESTURES_LEVELS = ("when_necessary", "when_sure", "when_unsure", "every_sentence
 DEFAULT_GESTURES_LEVEL = "when_sure"
 
 
+# The tools of alarms and reminders, switched off with them (ALARMS_ENABLED=false).
+ALARM_TOOL_NAMES = (
+    "set_alarm",
+    "set_reminder",
+    "list_alarms_and_reminders",
+    "cancel_alarm_or_reminder",
+    "snooze_alarm",
+    "stop_alarm",
+)
+
+
 def disabled_tool_names() -> frozenset[str]:
     """Return the tools that configuration switches off, whatever profile or saved tool list enables them."""
-    if config.FACE_FOLLOWING_ENABLED:
-        return frozenset()
-    return frozenset({FACE_FOLLOWING_TOOL_NAME})
+    disabled: set[str] = set()
+    if not config.FACE_FOLLOWING_ENABLED:
+        disabled.add(FACE_FOLLOWING_TOOL_NAME)
+    if not config.ALARMS_ENABLED:
+        disabled.update(ALARM_TOOL_NAMES)
+    return frozenset(disabled)
 
 
 def normalize_gestures_level(value: object) -> str | None:
@@ -227,6 +241,9 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
 IDLE_MIN_INTERVAL_S = 3.0
 IDLE_MIN_HOME_AFTER_S = 5.0
 IDLE_MIN_BOREDOM_STEP_MINUTES = 0.5
+# Floors for alarms: a ring long enough to be heard once (one chime and announcement), a snooze of a minute.
+ALARM_MIN_RING_S = 10.0
+ALARM_MIN_SNOOZE_MIN = 1.0
 
 
 def _env_at_least(name: str, default: float, floor: float, off: float | None = None) -> float:
@@ -472,6 +489,12 @@ class Config:
     IDLE_AUTO_NAP = _env_flag("IDLE_AUTO_NAP", default=True)
     # Loudness of the play_sound tool's effects relative to the robot's voice, from 0 (silent) to 1 (as loud).
     SOUND_EFFECT_VOLUME = min(1.0, _env_float("SOUND_EFFECT_VOLUME", 0.6))
+    # Alarms and reminders (alarms.py); read at startup. How long an alarm rings unanswered at most, how long a
+    # snooze lasts by default, and how late a reminder or alarm missed while the app was down is still announced.
+    ALARMS_ENABLED = _env_flag("ALARMS_ENABLED", default=True)
+    ALARM_RING_MAX_S = _env_at_least("ALARM_RING_MAX_S", 60.0, ALARM_MIN_RING_S)
+    ALARM_SNOOZE_MIN = _env_at_least("ALARM_SNOOZE_MIN", 9.0, ALARM_MIN_SNOOZE_MIN)
+    REMINDER_MISSED_GRACE_MIN = _env_float("REMINDER_MISSED_GRACE_MIN", 60.0)
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
     # Optional bearer for HF_REALTIME_CONNECTION_MODE=local; HF_TOKEN is used when unset.
     REALTIME_API_KEY = os.getenv(REALTIME_API_KEY_ENV)
@@ -613,6 +636,10 @@ def refresh_runtime_config_from_env() -> None:
     config.IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.6))
     config.IDLE_AUTO_NAP = _env_flag("IDLE_AUTO_NAP", default=True)
     config.SOUND_EFFECT_VOLUME = min(1.0, _env_float("SOUND_EFFECT_VOLUME", 0.6))
+    config.ALARMS_ENABLED = _env_flag("ALARMS_ENABLED", default=True)
+    config.ALARM_RING_MAX_S = _env_at_least("ALARM_RING_MAX_S", 60.0, ALARM_MIN_RING_S)
+    config.ALARM_SNOOZE_MIN = _env_at_least("ALARM_SNOOZE_MIN", 9.0, ALARM_MIN_SNOOZE_MIN)
+    config.REMINDER_MISSED_GRACE_MIN = _env_float("REMINDER_MISSED_GRACE_MIN", 60.0)
 
 
 # Files the app writes into its instance directory, migrated once when the

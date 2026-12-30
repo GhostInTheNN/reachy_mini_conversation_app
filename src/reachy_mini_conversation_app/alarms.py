@@ -1,0 +1,812 @@
+"""Alarms and reminders: kept on disk, announced out loud when due; an alarm rings until it is stopped or snoozed.
+
+They are kept in ``alarms.json`` in the instance directory, rewritten whole on every change (a temporary file
+renamed over it), so they survive a restart of the app and a write cut short leaves the last good file. Without an
+instance directory they live in memory only.
+
+Times are the robot's local time (``TZ``, else the system's zone; see local_time.py), resolved through zoneinfo
+when needed: a repeating alarm keeps its wall time ("07:00 on weekdays") and each next ring is computed from it, so
+it rings at 07:00 on either side of a daylight saving change. A wall time that does not exist that day (skipped
+when the clocks go forward) rings an hour later, at the same instant as the hour before the change; one that
+happens twice (when they go back) rings the first time only. A one-off alarm or a reminder is kept as an instant.
+
+The scheduler checks about every second (``AlarmClock.run``, on the app's event loop). When something is due:
+
+- it waits for the conversation turn under way to end (``IDLE_WAIT_S`` at most), so it never cuts in;
+- a napping robot gets up first, through ``NapController.wake``: the only way the alarms move the robot;
+- the chime rings and the conversation handler announces it (its ``announce``, as for timers);
+- a reminder is said once. An alarm rings again every ``RING_INTERVAL_S`` (once the reply has played and nobody
+  speaks) until ``stop_alarm`` or ``snooze_alarm``, or for ``ALARM_RING_MAX_S`` at most. A snooze rings it again
+  some minutes later. A repeating alarm has its next ring scheduled as soon as it starts ringing.
+
+Due items fire one at a time, in order. While one fires (from when it is due until its ringing ends), it counts as
+interaction for the idle routine (``last_active_at``): the robot does not fidget or doze off meanwhile.
+
+Missed: an item more than ``REMINDER_MISSED_GRACE_MIN`` late is dropped with a log line (a repeating alarm keeps
+its next ring), whether the app was down or the clock jumped forward. At start, anything missed by less is
+announced once, as late, and a repeating alarm just takes its next ring. A clock set back recomputes the next ring
+of repeating alarms; one-off items keep their instant.
+"""
+
+from __future__ import annotations
+import os
+import re
+import json
+import time
+import asyncio
+import logging
+from typing import Any, Callable, Iterable
+from pathlib import Path
+from datetime import UTC, date, tzinfo, datetime, timedelta
+from dataclasses import field, dataclass
+
+from reachy_mini_conversation_app.config import config
+from reachy_mini_conversation_app.timers import Announcer, describe_duration
+from reachy_mini_conversation_app.local_time import local_timezone
+
+
+logger = logging.getLogger(__name__)
+
+ALARMS_FILE_NAME = "alarms.json"
+ALARMS_FILE_VERSION = 1
+MAX_ENTRIES = 50
+MAX_AHEAD = timedelta(days=366)
+MAX_TEXT_CHARS = 200
+TICK_S = 1.0
+POLL_S = 0.2
+# A due item waits at most this long for the conversation turn under way to end; then it is said anyway.
+IDLE_WAIT_S = 30.0
+# Getting up from a nap takes a few seconds; past this the alarm rings anyway.
+WAKE_TIMEOUT_S = 20.0
+# An alarm rings again this long after its last round began, once that reply has played and nobody speaks.
+RING_INTERVAL_S = 12.0
+# Fired this late, an item is announced as late (the app was down, or the conversation held it up).
+LATE_AFTER_S = 120.0
+# The wall clock moved this much more (or less) than the time that passed: it was set, not just ticking.
+CLOCK_JUMP_S = 30.0
+# "Snooze" just after an alarm stopped ringing on its own still snoozes it.
+SNOOZE_AFTER_RING_S = 300.0
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+EVERY_DAY = (0, 1, 2, 3, 4, 5, 6)
+WORKDAYS = (0, 1, 2, 3, 4)
+WEEKEND = (5, 6)
+
+_sleep = asyncio.sleep  # tests make time pass faster
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def local_zone() -> tzinfo:
+    """Return the robot's local time zone now (``TZ`` from the instance ``.env`` included); UTC if none is known."""
+    zone, _name = local_timezone()
+    return zone if zone is not None else UTC
+
+
+# --- parsing the tools' arguments -----------------------------------------------------------------------------------
+
+_CLOCK_RE = re.compile(r"^(\d{1,2})(?:[:.h](\d{2}))?(?::\d{2})?\s*(?:([ap])\.?\s*m\.?)?$")
+_WORDS_FOR_CLOCKS = {"noon": (12, 0), "midday": (12, 0), "midnight": (0, 0)}
+
+
+def parse_clock(text: str) -> tuple[int, int]:
+    """Return the (hour, minute) of a time of day: "07:30", "7:30", "19.30", "7", "7am", "7:30 p.m.", "noon"."""
+    raw = text.strip().lower()
+    if raw in _WORDS_FOR_CLOCKS:
+        return _WORDS_FOR_CLOCKS[raw]
+    match = _CLOCK_RE.match(raw)
+    if match is None:
+        raise ValueError(f"{text!r} is not a time of day; give it as HH:MM, e.g. 07:30 or 19:00")
+    hour, minute, half = int(match.group(1)), int(match.group(2) or 0), match.group(3)
+    if half is not None:
+        if not 1 <= hour <= 12:
+            raise ValueError(f"{text!r} is not a time of day: with am or pm the hour runs from 1 to 12")
+        hour = hour % 12 + (12 if half == "p" else 0)
+    if hour > 23 or minute > 59:
+        raise ValueError(f"{text!r} is not a time of day: hours run from 0 to 23, minutes from 0 to 59")
+    return hour, minute
+
+
+def _weekday(word: str) -> int | None:
+    """Return the weekday (0 for Monday) a word names, "mon", "Tuesday", "thurs" or "fridays" alike; None if none."""
+    text = word.strip().lower().rstrip(".")
+    if text.endswith("s") and text[:-1] in WEEKDAYS:
+        text = text[:-1]
+    if len(text) < 2:
+        return None
+    matches = [index for index, name in enumerate(WEEKDAYS) if name.startswith(text)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def parse_repeat(value: object) -> tuple[int, ...]:
+    """Return the weekdays (0 for Monday) an alarm repeats on; () for none.
+
+    ``value`` is "none", "daily", "weekdays", "weekends", weekday names ("mon, wed, fri") or a list of them.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("", "none", "once", "no", "never", "one-off", "one off"):
+            return ()
+        if text in ("daily", "every day", "everyday", "all"):
+            return EVERY_DAY
+        if text in ("weekdays", "every weekday", "workdays", "working days"):
+            return WORKDAYS
+        if text in ("weekends", "weekend", "every weekend"):
+            return WEEKEND
+        words: list[str] = [part for part in re.split(r"[,;/&\s]+|\band\b", text) if part and part.strip()]
+    elif isinstance(value, (list, tuple)):
+        words = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("repeat days are weekday names, e.g. ['mon', 'wed']")
+            group = parse_repeat(item) if item.strip().lower() in ("weekdays", "weekends", "daily") else None
+            if group is not None:
+                words.extend(WEEKDAYS[day] for day in group)
+            else:
+                words.append(item)
+    else:
+        raise ValueError("repeat is none, daily, weekdays, weekends or a list of weekdays")
+    days: set[int] = set()
+    for word in words:
+        day = _weekday(word)
+        if day is None:
+            raise ValueError(f"{word!r} is not a weekday; repeat is none, daily, weekdays, weekends or weekday names")
+        days.add(day)
+    return tuple(sorted(days))
+
+
+def wall_time(day: date, clock: tuple[int, int], zone: tzinfo) -> datetime:
+    """Return the instant (UTC) the clocks in ``zone`` show ``clock`` on ``day``.
+
+    A wall time that does not exist that day (the clocks go forward over it) is read with the offset before the
+    change, an hour later; one that happens twice (they go back) is the first.
+    """
+    local = datetime(day.year, day.month, day.day, clock[0], clock[1], tzinfo=zone)  # fold=0: the first
+    return local.astimezone(UTC)
+
+
+def next_occurrence(clock: tuple[int, int], days: Iterable[int], zone: tzinfo, after: datetime) -> datetime:
+    """Return the first instant (UTC) after ``after`` the clocks show ``clock`` on one of ``days`` (any day if none)."""
+    allowed = set(days) or set(EVERY_DAY)
+    start = after.astimezone(zone).date()
+    for offset in range(9):  # a week and a bit covers any set of days, even across a time change
+        day = start + timedelta(days=offset)
+        if day.weekday() not in allowed:
+            continue
+        candidate = wall_time(day, clock, zone)
+        if candidate > after:
+            return candidate
+    raise ValueError(f"no {clock[0]:02d}:{clock[1]:02d} after {after.isoformat()}")  # never: some day matches
+
+
+def _parse_day(text: str, clock: tuple[int, int], now: datetime, zone: tzinfo) -> datetime:
+    """Return when ``clock`` falls on the day ``text`` names: today, tomorrow, a weekday (the next one) or a date."""
+    raw = text.strip().lower()
+    today = now.astimezone(zone).date()
+    if raw in ("today", "tonight", "this evening", "this morning", "this afternoon"):
+        return wall_time(today, clock, zone)
+    if raw == "tomorrow":
+        return wall_time(today + timedelta(days=1), clock, zone)
+    weekday = _weekday(raw.removeprefix("next ").removeprefix("this ").strip())
+    if weekday is not None:
+        return next_occurrence(clock, (weekday,), zone, now)
+    try:
+        return wall_time(date.fromisoformat(raw), clock, zone)
+    except ValueError:
+        pass
+    raise ValueError(f"{text!r} is not a day; give today, tomorrow, a weekday or a date like 2027-01-31")
+
+
+def resolve_time(time_text: str, day: str | None, now: datetime, zone: tzinfo) -> tuple[datetime, tuple[int, int]]:
+    """Return the instant (UTC) a tool's time names, in the future, and its wall time (hour, minute).
+
+    ``time_text`` is a local ISO date and time ("2027-01-31T07:30") or a time of day ("07:30"); a time of day falls
+    on ``day`` (today, tomorrow, a weekday or a date), or when it next comes round. An ISO time with an offset is
+    taken as that instant.
+    """
+    raw = time_text.strip()
+    if not raw:
+        raise ValueError("give a time, e.g. 07:30, or a date and time, e.g. 2027-01-31T07:30")
+    at: datetime
+    if re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError as e:
+            raise ValueError(f"{time_text!r} is not a date and time like 2027-01-31T07:30") from e
+        if parsed.tzinfo is None:
+            clock = (parsed.hour, parsed.minute)
+            at = wall_time(parsed.date(), clock, zone)
+        else:
+            at = parsed.astimezone(UTC)
+            local = at.astimezone(zone)
+            clock = (local.hour, local.minute)
+    else:
+        clock = parse_clock(raw)
+        if day and day.strip():
+            at = _parse_day(day, clock, now, zone)
+        else:
+            at = next_occurrence(clock, (), zone, now)
+    if at <= now:
+        raise ValueError(f"{describe_when(at, now, zone)} has already passed")
+    if at - now > MAX_AHEAD:
+        raise ValueError("that is more than a year away")
+    return at, clock
+
+
+def describe_when(at: datetime, now: datetime, zone: tzinfo) -> str:
+    """Say when ``at`` is, the way a person would: "today at 07:30", "tomorrow at 07:30", "Friday 2 January at 07:30"."""
+    local, today = at.astimezone(zone), now.astimezone(zone).date()
+    clock = local.strftime("%H:%M")
+    days_away = (local.date() - today).days
+    if days_away == 0:
+        return f"today at {clock}"
+    if days_away == 1:
+        return f"tomorrow at {clock}"
+    if days_away == -1:
+        return f"yesterday at {clock}"
+    if 1 < days_away < 7:
+        return f"{WEEKDAYS[local.weekday()].capitalize()} at {clock}"
+    year = f" {local.year}" if local.year != today.year else ""
+    return f"{WEEKDAYS[local.weekday()].capitalize()} {local.day} {local.strftime('%B')}{year} at {clock}"
+
+
+def describe_days(days: Iterable[int]) -> str:
+    """Say which days an alarm repeats on: "every day", "weekdays", "weekends", "Monday, Wednesday and Friday"."""
+    chosen = tuple(sorted(set(days)))
+    if chosen == EVERY_DAY:
+        return "every day"
+    if chosen == WORKDAYS:
+        return "weekdays"
+    if chosen == WEEKEND:
+        return "weekends"
+    names = [WEEKDAYS[day].capitalize() for day in chosen]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+# --- what is kept --------------------------------------------------------------------------------------------------
+
+
+def _instant(value: object) -> datetime | None:
+    """Read an instant written by ``_written``; None for null."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"not an instant: {value!r}")
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError(f"an instant without its offset: {value!r}")
+    return parsed.astimezone(UTC)
+
+
+def _written(value: datetime | None) -> str | None:
+    return None if value is None else value.astimezone(UTC).isoformat()
+
+
+@dataclass
+class Entry:
+    """One alarm or reminder."""
+
+    id: str
+    kind: str  # "alarm" or "reminder"
+    text: str  # an alarm's label (may be empty), a reminder's text
+    due: datetime | None  # UTC: the next regular ring; None once a one-off has rung (it may still be snoozed)
+    clock: tuple[int, int] | None = None  # a repeating alarm's wall time
+    days: tuple[int, ...] = ()  # the weekdays (0 for Monday) a repeating alarm rings on; () for a one-off
+    snoozed_until: datetime | None = None  # UTC: a snoozed alarm rings again then
+    cancelled: bool = field(default=False, compare=False)  # cancelled while it waited its turn to fire
+
+    @property
+    def repeats(self) -> bool:
+        """Return True for a repeating alarm."""
+        return bool(self.days) and self.clock is not None
+
+    def next_at(self) -> datetime | None:
+        """Return when it next fires (UTC): its regular time or the end of a snooze, the sooner; None if never."""
+        times = [moment for moment in (self.due, self.snoozed_until) if moment is not None]
+        return min(times) if times else None
+
+    def to_json(self) -> dict[str, Any]:
+        """Return it as written to the file."""
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "text": self.text,
+            "due": _written(self.due),
+            "clock": None if self.clock is None else f"{self.clock[0]:02d}:{self.clock[1]:02d}",
+            "days": list(self.days),
+            "snoozed_until": _written(self.snoozed_until),
+        }
+
+    @classmethod
+    def from_json(cls, raw: object) -> "Entry":
+        """Read one written by ``to_json``; raises ValueError (or KeyError, TypeError) on anything else."""
+        if not isinstance(raw, dict):
+            raise ValueError("not an object")
+        kind = raw["kind"]
+        if kind not in ("alarm", "reminder"):
+            raise ValueError(f"unknown kind {kind!r}")
+        clock = None if raw.get("clock") is None else parse_clock(str(raw["clock"]))
+        days = tuple(sorted({int(day) for day in raw.get("days") or ()}))
+        if any(not 0 <= day <= 6 for day in days):
+            raise ValueError(f"bad days {days!r}")
+        entry = cls(
+            id=str(raw["id"]),
+            kind=kind,
+            text=str(raw.get("text") or "")[:MAX_TEXT_CHARS],
+            due=_instant(raw.get("due")),
+            clock=clock,
+            days=days if clock is not None else (),
+            snoozed_until=_instant(raw.get("snoozed_until")),
+        )
+        if entry.next_at() is None and not entry.repeats:
+            raise ValueError("never fires")
+        return entry
+
+
+class AlarmStore:
+    """The alarms file: read once at start, rewritten whole on every change."""
+
+    def __init__(self, path: Path | None) -> None:
+        """Keep the alarms in ``path``; None keeps them in memory only."""
+        self.path = path
+
+    def load(self) -> tuple[list[Entry], int]:
+        """Return the entries kept and the next id number; none from a missing or unreadable file (set aside)."""
+        path = self.path
+        if path is None or not path.exists():
+            return [], 1
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+                raise ValueError("not an alarms file")
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            aside = path.with_name(f"{path.name}.unreadable")
+            logger.error("Alarms file %s is unreadable (%s): starting with none, the file kept as %s", path, e, aside)
+            try:
+                path.replace(aside)
+            except OSError as move_error:
+                logger.warning("Could not set the unreadable alarms file aside: %s", move_error)
+            return [], 1
+        entries: list[Entry] = []
+        for raw in data["entries"]:
+            try:
+                entries.append(Entry.from_json(raw))
+            except (KeyError, TypeError, ValueError) as e:
+                logger.warning("Skipping an unreadable entry in %s (%s): %r", path, e, raw)
+        numbers = [int(entry.id[1:]) for entry in entries if entry.id[1:].isdigit()]
+        try:
+            next_id = int(data.get("next_id", 1))
+        except (TypeError, ValueError):
+            next_id = 1
+        return entries, max([next_id, *(number + 1 for number in numbers)])
+
+    def save(self, entries: Iterable[Entry], next_id: int) -> None:
+        """Write the entries: to a temporary file first, renamed over the file, so a crash leaves the last good one."""
+        path = self.path
+        if path is None:
+            return
+        payload = {
+            "version": ALARMS_FILE_VERSION,
+            "next_id": next_id,
+            "entries": [entry.to_json() for entry in entries],
+        }
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with temporary.open("w", encoding="utf-8") as file:
+                file.write(f"{json.dumps(payload, indent=2)}\n")
+                file.flush()
+                os.fsync(file.fileno())
+            temporary.replace(path)
+        except OSError as e:
+            logger.error("Could not save the alarms to %s: %s", path, e)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+# --- the clock -----------------------------------------------------------------------------------------------------
+
+
+class AlarmClock:
+    """The app's alarms and reminders; use it from the app's event loop, apart from ``last_active_at``."""
+
+    def __init__(self, path: Path | None, nap: Any | None = None, *, now: Callable[[], datetime] = _utc_now) -> None:
+        """Keep the alarms in ``path`` (None: in memory only); ``nap`` is the NapController to wake the robot with."""
+        self._store = AlarmStore(path)
+        self._nap = nap
+        self._now = now
+        entries, self._next_id = self._store.load()
+        self._entries: dict[str, Entry] = {entry.id: entry for entry in entries}
+        self._announcer: Announcer | None = None
+        self._busy: Callable[[], bool] = lambda: False
+        self._fire_lock: asyncio.Lock | None = None
+        self._firing: set[asyncio.Task[None]] = set()
+        self._ringing: Entry | None = None
+        self._ring_stop: asyncio.Event | None = None
+        self._last_rung: tuple[Entry, float] | None = None  # the last alarm that rang, and when it stopped
+        self._active = 0  # items firing: waiting their turn, waking the robot, announcing or ringing
+        self._active_until = float("-inf")
+        if path is None:
+            logger.warning("No instance directory: alarms and reminders are kept in memory only")
+        elif entries:
+            logger.info("Loaded %d alarm(s) and reminder(s) from %s", len(entries), path)
+
+    # --- the conversation ---
+
+    def set_announcer(self, announcer: Announcer | None) -> None:
+        """Make ``announcer`` say the alarms and reminders from now on (the active conversation handler's)."""
+        self._announcer = announcer
+
+    def announces_with(self, announcer: Announcer) -> bool:
+        """Return True if ``announcer`` is the one alarms are announced with."""
+        return self._announcer == announcer
+
+    def last_active_at(self) -> float:
+        """Return the last time (``time.monotonic()``) an alarm or reminder was firing: now while one is.
+
+        Safe from any thread: the idle routine counts it as interaction, so the robot does not fidget or doze off
+        while an alarm rings.
+        """
+        return time.monotonic() if self._active > 0 else self._active_until
+
+    # --- what the tools do ---
+
+    def now(self) -> datetime:
+        """Return the time now (UTC), by the clock the alarms go by."""
+        return self._now()
+
+    def entries(self) -> list[Entry]:
+        """Return the alarms and reminders, the soonest first."""
+        far = datetime.max.replace(tzinfo=UTC)
+        return sorted(self._entries.values(), key=lambda entry: entry.next_at() or far)
+
+    def add_alarm(self, at: datetime, label: str, clock: tuple[int, int], days: tuple[int, ...] = ()) -> Entry | str:
+        """Set an alarm ringing at ``at`` (UTC), then on ``days`` at ``clock`` if it repeats; or say why not."""
+        return self._add(
+            Entry(self._take_id("a"), "alarm", label.strip()[:MAX_TEXT_CHARS], at, clock if days else None, days)
+        )
+
+    def add_reminder(self, at: datetime, text: str) -> Entry | str:
+        """Set a reminder of ``text`` at ``at`` (UTC); or say why not."""
+        return self._add(Entry(self._take_id("r"), "reminder", text.strip()[:MAX_TEXT_CHARS], at))
+
+    def find(self, query: str) -> list[Entry]:
+        """Return the entries ``query`` names: by id, by words of their label or text, or by their time ("07:30")."""
+        wanted = query.strip().lower()
+        if not wanted:
+            return []
+        by_id = [entry for entry in self.entries() if entry.id == wanted]
+        if by_id:
+            return by_id
+        by_text = [entry for entry in self.entries() if entry.text and wanted in entry.text.lower()]
+        if by_text:
+            return by_text
+        try:
+            clock = parse_clock(wanted.removesuffix("alarm").removesuffix("reminder").strip())
+        except ValueError:
+            return []
+        zone = local_zone()
+        return [entry for entry in self.entries() if self._clock_of(entry, zone) == clock]
+
+    def cancel(self, entries: Iterable[Entry]) -> None:
+        """Remove ``entries`` for good, a repeating alarm's later rings too; one ringing or waiting to fire stops."""
+        for entry in entries:
+            entry.cancelled = True
+            self._entries.pop(entry.id, None)
+            if entry is self._ringing:
+                self._stop_ringing()
+            logger.info("%s %s cancelled", entry.kind.capitalize(), entry.id)
+        self._save()
+
+    def ringing(self) -> Entry | None:
+        """Return the alarm ringing now, if any."""
+        return self._ringing
+
+    def stop(self) -> Entry | None:
+        """Stop the alarm ringing now; return it, or None if none rings. A repeating one still rings next time."""
+        entry = self._ringing
+        if entry is None:
+            return None
+        self._stop_ringing()
+        logger.info("Alarm %s stopped", entry.id)
+        return entry
+
+    def snooze(self, minutes: float) -> Entry | str:
+        """Stop the alarm ringing (or that just stopped on its own) and ring it again in ``minutes``; or say why not."""
+        entry = self._ringing
+        if entry is None and self._last_rung is not None:
+            rung, stopped_at = self._last_rung
+            if time.monotonic() - stopped_at <= SNOOZE_AFTER_RING_S and not rung.cancelled:
+                entry = rung
+        if entry is None:
+            return "no alarm is ringing"
+        entry.snoozed_until = self._now() + timedelta(minutes=minutes)
+        self._entries[entry.id] = entry  # a one-off that rang is kept until its snooze has rung
+        self._stop_ringing()
+        self._save()
+        logger.info("Alarm %s snoozed for %s", entry.id, describe_duration(minutes * 60.0))
+        return entry
+
+    def describe(self, entry: Entry) -> dict[str, object]:
+        """Return the entry for the model."""
+        now, zone = self._now(), local_zone()
+        described: dict[str, object] = {"id": entry.id, "kind": entry.kind}
+        if entry.text:
+            described["label" if entry.kind == "alarm" else "text"] = entry.text
+        at = entry.next_at()
+        if at is not None:
+            described["when"] = describe_when(at, now, zone)
+            described["in"] = describe_duration(max(0.0, (at - now).total_seconds()))
+        if entry.repeats:
+            described["repeats"] = describe_days(entry.days)
+        if entry.snoozed_until is not None:
+            described["snoozed_until"] = entry.snoozed_until.astimezone(zone).strftime("%H:%M")
+        if entry is self._ringing:
+            described["status"] = "ringing now"
+        return described
+
+    # --- the scheduler ---
+
+    async def run(self, busy: Callable[[], bool] | None = None) -> None:
+        """Fire what is due, checking about every second, until cancelled; first, what was missed while down.
+
+        ``busy()`` is True while a conversation turn is under way (``LocalStream.conversation_busy``).
+        """
+        if busy is not None:
+            self._busy = busy
+        try:
+            self._catch_up()
+        except Exception:
+            logger.exception("Could not catch up on missed alarms")
+        last_wall, last_tick = self._now(), time.monotonic()
+        while True:
+            await _sleep(TICK_S)
+            try:
+                now, tick = self._now(), time.monotonic()
+                drift = (now - last_wall).total_seconds() - (tick - last_tick)
+                if drift < -CLOCK_JUMP_S:
+                    self._clock_set_back(now, -drift)
+                last_wall, last_tick = now, tick
+                self._fire_due(now)
+            except Exception:
+                logger.exception("Alarm check failed")
+
+    def _catch_up(self) -> None:
+        """At start: say once what was missed by less than the grace period, late; drop what is older."""
+        now, zone = self._now(), local_zone()
+        grace = timedelta(minutes=config.REMINDER_MISSED_GRACE_MIN)
+        for entry in self.entries():
+            if entry.repeats and entry.clock is not None:
+                if entry.snoozed_until is not None and entry.snoozed_until <= now:
+                    logger.info("Alarm %s: its snooze ended while the app was not running", entry.id)
+                    entry.snoozed_until = None
+                # Its next ring, in the zone in force now: a repeating alarm missed is not rung late.
+                entry.due = next_occurrence(entry.clock, entry.days, zone, now)
+                continue
+            at = entry.next_at()
+            if at is None or at > now:
+                continue
+            if now - at > grace:
+                logger.info(
+                    "Dropping %s %s (%s): due %s, missed while the app was not running",
+                    entry.kind,
+                    entry.id,
+                    entry.text or "no label",
+                    describe_when(at, now, zone),
+                )
+                self._entries.pop(entry.id, None)
+                continue
+            self._advance(entry, now)
+            self._start_firing(entry, at, late=True)
+        self._save()
+
+    def _fire_due(self, now: datetime) -> None:
+        """Fire what is due by ``now``; drop (or move on) what is later than the grace period."""
+        grace = timedelta(minutes=config.REMINDER_MISSED_GRACE_MIN)
+        changed = False
+        for entry in self.entries():
+            at = entry.next_at()
+            if at is None or at > now:
+                continue
+            changed = True
+            if now - at > grace:
+                zone = local_zone()
+                logger.warning(
+                    "%s %s (%s) was due %s, too long ago: the clock jumped or the app stalled; not announcing it",
+                    entry.kind.capitalize(),
+                    entry.id,
+                    entry.text or "no label",
+                    describe_when(at, now, zone),
+                )
+                self._advance(entry, now)
+                continue
+            self._advance(entry, now)
+            self._start_firing(entry, at, late=(now - at).total_seconds() > LATE_AFTER_S)
+        if changed:
+            self._save()
+
+    def _clock_set_back(self, now: datetime, by_s: float) -> None:
+        """Reschedule repeating alarms from the new time after the clock went back; one-offs keep their instant."""
+        logger.warning("The clock went back %s: rescheduling repeating alarms", describe_duration(by_s))
+        zone = local_zone()
+        for entry in self._entries.values():
+            if entry.repeats and entry.clock is not None:
+                entry.due = next_occurrence(entry.clock, entry.days, zone, now)
+        self._save()
+
+    def _advance(self, entry: Entry, now: datetime) -> None:
+        """Move ``entry`` past ``now``: a repeating alarm to its next ring; a one-off is removed once nothing is left."""
+        if entry.snoozed_until is not None and entry.snoozed_until <= now:
+            entry.snoozed_until = None
+        if entry.due is not None and entry.due <= now:
+            entry.due = (
+                next_occurrence(entry.clock, entry.days, local_zone(), now)
+                if entry.repeats and entry.clock is not None
+                else None
+            )
+        if entry.next_at() is None:
+            self._entries.pop(entry.id, None)
+
+    def _start_firing(self, entry: Entry, at: datetime, late: bool) -> None:
+        """Fire ``entry`` on its own task, after any firing before it."""
+        self._active += 1
+        task = asyncio.get_running_loop().create_task(self._fire(entry, at, late), name=f"alarm-{entry.id}")
+        self._firing.add(task)
+        task.add_done_callback(self._firing.discard)
+
+    async def _fire(self, entry: Entry, at: datetime, late: bool) -> None:
+        """Wait for its turn and a quiet moment, get the robot up, then say it once or ring it."""
+        try:
+            if self._fire_lock is None:
+                self._fire_lock = asyncio.Lock()
+            async with self._fire_lock:
+                if entry.cancelled:
+                    return
+                logger.info(
+                    "%s %s due%s: %s", entry.kind.capitalize(), entry.id, " (late)" if late else "", entry.text
+                )
+                rings = entry.kind == "alarm" and not late
+                if rings:
+                    # Ringing from now on: "stop" or "snooze" works while it waits for quiet or the robot gets up.
+                    self._ringing, self._ring_stop = entry, asyncio.Event()
+                try:
+                    await self._wait_for_quiet()
+                    await self._wake()
+                    if rings and self._ring_stop is not None:
+                        await self._ring(entry, at, self._ring_stop)
+                    elif not rings and not entry.cancelled:
+                        await self._announce(self._said(entry, at, late), lambda: not entry.cancelled)
+                finally:
+                    if rings:
+                        self._ringing, self._ring_stop = None, None
+                        self._last_rung = (entry, time.monotonic())
+        except Exception:
+            logger.exception("Firing %s %s failed", entry.kind, entry.id)
+        finally:
+            self._active -= 1
+            self._active_until = time.monotonic()
+
+    async def _wait_for_quiet(self) -> None:
+        """Wait for the conversation turn under way to end, ``IDLE_WAIT_S`` at most."""
+        deadline = time.monotonic() + IDLE_WAIT_S
+        while self._busy() and time.monotonic() < deadline:
+            await _sleep(POLL_S)
+
+    async def _wake(self) -> None:
+        """Get a napping robot up, through the nap's own safe wake (the motors, then the wake-up move)."""
+        nap = self._nap
+        if nap is None or not nap.napping:
+            return
+        logger.info("Waking from a nap for an alarm or reminder")
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(nap.wake), timeout=WAKE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("Still getting up after %.0f s; announcing anyway", WAKE_TIMEOUT_S)
+            return
+        if isinstance(result, dict) and "error" in result:
+            logger.warning("Could not wake from the nap: %s", result["error"])
+
+    async def _ring(self, entry: Entry, at: datetime, stop: asyncio.Event) -> None:
+        """Ring ``entry``: chime and announce, again every ``RING_INTERVAL_S``, until ``stop``, a cancel or time's up."""
+        ends = time.monotonic() + config.ALARM_RING_MAX_S
+        rounds = 0
+        while not stop.is_set() and not entry.cancelled and time.monotonic() < ends:
+            round_began = time.monotonic()
+            await self._announce(
+                self._said(entry, at, late=False, again=rounds > 0),
+                lambda: not stop.is_set() and not entry.cancelled and time.monotonic() < ends,
+            )
+            rounds += 1
+            # The next round once this one's reply has played and nobody speaks, RING_INTERVAL_S after it began.
+            next_round = round_began + RING_INTERVAL_S
+            while not stop.is_set() and time.monotonic() < ends and (time.monotonic() < next_round or self._busy()):
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=POLL_S)
+                except asyncio.TimeoutError:
+                    pass
+        if not stop.is_set() and not entry.cancelled:
+            logger.info("Alarm %s rang for %.0f s unanswered; it stops", entry.id, config.ALARM_RING_MAX_S)
+
+    def _stop_ringing(self) -> None:
+        if self._ring_stop is not None:
+            self._ring_stop.set()
+
+    async def _announce(self, text: str, still_wanted: Callable[[], bool]) -> bool:
+        """Have the conversation say ``text`` after the chime; the handler that took over tries if one did."""
+        tried: list[Announcer] = []
+        while still_wanted() and (announcer := self._announcer) is not None and announcer not in tried:
+            tried.append(announcer)
+            try:
+                if await announcer(text, still_wanted, chime=True):
+                    return True
+            except Exception as e:
+                logger.error("Announcing failed: %s", e)
+        if still_wanted():
+            logger.warning("Could not announce: %s", text)
+        return False
+
+    def _said(self, entry: Entry, at: datetime, late: bool, again: bool = False) -> str:
+        """Return what the robot is told when ``entry`` fires."""
+        zone = local_zone()
+        clock = at.astimezone(zone).strftime("%H:%M")
+        if entry.kind == "reminder":
+            if late:
+                return (
+                    f"A reminder due {describe_when(at, self._now(), zone)} came due while you were off: "
+                    f"{entry.text}. Say it was missed earlier."
+                )
+            return f"Reminder: {entry.text}."
+        label = f" ({entry.text})" if entry.text else ""
+        if late:
+            return (
+                f"The {clock} alarm{label} went off while you were off, {describe_when(at, self._now(), zone)}. "
+                "Tell the user it was missed."
+            )
+        if again:
+            return (
+                f"The {clock} alarm{label} is still ringing. Remind the user, in a few words, to say stop or snooze."
+            )
+        return (
+            f"It's {clock}: the alarm{label} is ringing. Tell the user it's time, and that they can say stop or snooze. "
+            "Don't move or use other tools while it rings."
+        )
+
+    # --- helpers ---
+
+    def _add(self, entry: Entry) -> Entry | str:
+        if len(self._entries) >= MAX_ENTRIES:
+            return f"there are already {MAX_ENTRIES} alarms and reminders; cancel one first"
+        self._entries[entry.id] = entry
+        self._save()
+        logger.info(
+            "%s %s set for %s%s",
+            entry.kind.capitalize(),
+            entry.id,
+            entry.due.isoformat() if entry.due else "?",
+            f", repeating {describe_days(entry.days)}" if entry.repeats else "",
+        )
+        return entry
+
+    def _take_id(self, prefix: str) -> str:
+        number, self._next_id = self._next_id, self._next_id + 1
+        return f"{prefix}{number}"
+
+    @staticmethod
+    def _clock_of(entry: Entry, zone: tzinfo) -> tuple[int, int] | None:
+        if entry.clock is not None:
+            return entry.clock
+        at = entry.next_at()
+        if at is None:
+            return None
+        local = at.astimezone(zone)
+        return local.hour, local.minute
+
+    def _save(self) -> None:
+        self._store.save(self.entries(), self._next_id)
