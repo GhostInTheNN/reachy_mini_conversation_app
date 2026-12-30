@@ -41,6 +41,7 @@ from reachy_mini_conversation_app.config import (
     get_hf_connection_selection,
     refresh_runtime_config_from_env,
 )
+from reachy_mini_conversation_app.sounds import chime
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_language, get_session_instructions
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32
 from reachy_mini_conversation_app.rfid_routes import RfidController, register_rfid_methods
@@ -134,6 +135,24 @@ PLAYBACK_LEAD_SECONDS = 0.1  # paced chunks reach the SDK this far ahead of thei
 EFFECT_VOICE_PEAK = 0.9
 EFFECT_MIN_PEAK = 1e-3  # below this (or not finite) a sound is treated as silence, not boosted thousands of times
 EFFECT_PUSH_TIMEOUT_S = 2.0  # how long a sound effect waits for the stream loop to take it
+# The chime alarms, reminders and timers ring with plays as loud as the robot's voice: it must carry across the room.
+CHIME_VOLUME = 1.0
+
+
+def _effect_samples(path: str, volume: float, sample_rate: int) -> NDArray[np.float32] | None:
+    """Decode the sound at ``path`` and scale its peak to ``volume`` of the voice's; None if it would be silent.
+
+    Raises if it cannot be decoded. A sound of silence (or with a NaN or Inf sample) is not boosted into noise.
+    """
+    samples = decode_sound_file(path, sample_rate)
+    if samples.size == 0:
+        return None
+    peak = float(np.max(np.abs(samples)))
+    if not np.isfinite(peak) or peak < EFFECT_MIN_PEAK or volume <= 0.0:
+        return None
+    target = float(min(volume, 1.0)) * EFFECT_VOICE_PEAK
+    scaled: NDArray[np.float32] = np.clip(samples * (target / peak), -1.0, 1.0).astype(np.float32)
+    return scaled
 
 
 class LocalStream:
@@ -206,6 +225,11 @@ class LocalStream:
         # _install_handler so the first install can inject it like any later one.
         self._rfid_controller: Optional[RfidController] = None
         self._startup_accessory_personality = startup_accessory_personality
+        # Sound effects queued after the reply's audio (queue_sound, queue_chime), by frame id, until they start
+        # playing: the frame itself is kept, so its id cannot be reused by another frame meanwhile.
+        self._queued_effects: dict[int, NDArray[np.int16]] = {}
+        if tool_deps is not None:
+            tool_deps.sounds = self  # the play_sound tool and the handler's chime play through the stream
         self._install_handler(handler)
 
     def _install_handler(self, handler: ConversationHandler) -> None:
@@ -368,14 +392,9 @@ class LocalStream:
         """
         try:
             sample_rate = self._robot.media.get_output_audio_samplerate()
-            samples = decode_sound_file(path, sample_rate)
-            if samples.size == 0:
+            samples = _effect_samples(path, volume, sample_rate)
+            if samples is None:
                 return 0.0
-            peak = float(np.max(np.abs(samples)))
-            if not np.isfinite(peak) or peak < EFFECT_MIN_PEAK or volume <= 0.0:
-                return 0.0
-            target = float(min(volume, 1.0)) * EFFECT_VOICE_PEAK
-            samples = np.clip(samples * (target / peak), -1.0, 1.0).astype(np.float32)
             loop = self._asyncio_loop
             if loop is None or not loop.is_running():
                 logger.warning("Not playing %s: the conversation is not running", path)
@@ -395,6 +414,62 @@ class LocalStream:
         except Exception as e:
             logger.warning("Could not play %s: %s", path, e)
             return 0.0
+
+    async def queue_sound(self, path: str, volume: float) -> float:
+        """Play the sound file at ``path`` after the reply audio already on its way; return its length, 0.0 if not.
+
+        For a sound the model asks for during its reply (the play_sound tool): unlike ``play_effect``, it does not
+        wait for a quiet moment or give way to the reply; it takes its turn on the playback path, after the audio
+        already queued or held back, and before the audio that comes next. ``volume`` is as for ``play_effect``.
+        Called on the stream loop; decoding runs off it.
+        """
+        try:
+            sample_rate = self._robot.media.get_output_audio_samplerate()
+            samples = await asyncio.to_thread(_effect_samples, path, volume, sample_rate)
+        except Exception as e:
+            logger.warning("Could not play %s: %s", path, e)
+            return 0.0
+        if samples is None:
+            return 0.0
+        return self._queue_effect(sample_rate, samples)
+
+    async def queue_chime(self) -> float:
+        """Play the chime of an alarm, reminder or timer after the audio on its way; return its length, 0.0 if not.
+
+        Called on the stream loop.
+        """
+        try:
+            sample_rate = self._robot.media.get_output_audio_samplerate()
+        except Exception as e:
+            logger.warning("Could not play the chime: %s", e)
+            return 0.0
+        return self._queue_effect(sample_rate, chime(sample_rate) * np.float32(CHIME_VOLUME * EFFECT_VOICE_PEAK))
+
+    def _queue_effect(self, sample_rate: int, samples: NDArray[np.float32]) -> float:
+        """Queue a sound effect on the playback path, behind the reply audio; return how long it plays.
+
+        It goes through the play loop like the voice: the playback clock runs past it, a flush (a barge-in) drops
+        it, and it never waits for the jitter buffer. The microphone is held shut while it plays (see
+        ``_effect_started``), so it is not heard as the user and cannot set off a wakeword.
+        """
+        frame = np.round(np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16).reshape(1, -1)
+        if frame.size == 0:
+            return 0.0
+        self._queued_effects[id(frame)] = frame
+        self.handler.queue_effect(sample_rate, frame)
+        return float(frame.size / sample_rate)
+
+    def _effect_started(self, frame: object, sample_rate: int) -> None:
+        """Hold the microphone shut while a queued sound effect plays, from the moment it reaches the speaker."""
+        effect = self._queued_effects.pop(id(frame), None)
+        if effect is None or effect is not frame:
+            return
+        nap = self._tool_deps.nap if self._tool_deps is not None else None
+        if nap is None:
+            return
+        # Its first part is pushed a little ahead of its slot, after what the speaker still has to play.
+        starts_in = max(0.0, self._playback_clock - time.monotonic())
+        nap.hold_mic_for(starts_in + effect.size / sample_rate)
 
     async def _push_effect(
         self, samples: NDArray[np.float32], sample_rate: int, abandoned: threading.Event | None = None
@@ -1244,6 +1319,7 @@ class LocalStream:
             handler.playback_pending_frames = 0
             handler.playback_ready.clear()
             self._drain_output_queue()
+            self._queued_effects.clear()  # dropped with the rest
             audio = self._robot.media.audio
             try:
                 if audio is not None:
@@ -1273,6 +1349,7 @@ class LocalStream:
                 retained_outputs.append(output)
             else:
                 self.handler.playback_frame_epochs.pop(id(output[1]), None)
+                self._queued_effects.pop(id(output[1]), None)
         for output in retained_outputs:
             queue.put_nowait(output)
 
@@ -1413,6 +1490,7 @@ class LocalStream:
                 chunk = audio_frame[offset : offset + chunk_samples] * handler.playback_gain
                 self._robot.media.push_audio_sample(chunk)
                 if offset == 0:
+                    self._effect_started(queued_frame, sample_rate)
                     handler.audio_frame_played(queued_frame)
                 self._emit_level("assistant", chunk)
                 self._playback_clock += chunk.size / sample_rate
@@ -1423,6 +1501,7 @@ class LocalStream:
             if handler is not self.handler or playback_epoch != handler.playback_epoch:
                 return
             self._robot.media.push_audio_sample(audio_frame)
+            self._effect_started(queued_frame, sample_rate)
             handler.audio_frame_played(queued_frame)
             self._emit_level("assistant", audio_frame)
             # Frames arrive faster than they play and the SDK queues them back to back.
@@ -1453,6 +1532,7 @@ class LocalStream:
                 sample_rate, audio_data = handler_output
                 playback_epoch = handler.playback_frame_epochs.pop(id(audio_data), playback_epoch)
                 if handler is not self.handler or playback_epoch != handler.playback_epoch:
+                    self._queued_effects.pop(id(audio_data), None)
                     continue
                 await self._play_audio_frame(handler, sample_rate, audio_data, playback_epoch)
                 # Counted until submitted, so a frame in hand still reads as speech in progress.

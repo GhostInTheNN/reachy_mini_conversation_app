@@ -693,6 +693,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._gestures_awaiting_audio.clear()
         self._release_held_audio()
 
+    def queue_effect(self, sample_rate: int, frame: NDArray[np.int16]) -> None:
+        """Queue a sound effect after the reply audio already queued or held: held audio is sent on first.
+
+        The model asks for a sound (play_sound) in a tool call, which comes after what it says in that response:
+        the audio held then is all that comes before the sound. It goes to playback now and the sound after it;
+        audio arriving later plays after the sound (a new reply's is held again as usual, while the sound plays).
+        The sound itself is never held: it is whole, and has no stream to smooth.
+        """
+        if self._holding:
+            self._release_held_audio()
+        super().queue_effect(sample_rate, frame)
+        # The next sentence's gesture waits for the sound too.
+        self._reply_audio_ends_at = max(time.monotonic(), self._reply_audio_ends_at) + frame.size / sample_rate
+
     def _next_prebuffer_s(self) -> float:
         """Return how much of the next reply's audio to hold: more for the session's first reply."""
         return config.PLAYBACK_PREBUFFER_S if self._replies_buffered == 0 else config.PLAYBACK_PREBUFFER_LATER_S

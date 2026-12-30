@@ -3493,6 +3493,56 @@ async def test_a_barge_in_during_the_prebuffer_leaves_nothing_counted(monkeypatc
     assert _queued_seconds(handler) == 0.0
 
 
+def _sound(seconds: float) -> np.ndarray:
+    return np.full((1, int(round(seconds * HuggingFaceRealtimeHandler.SAMPLE_RATE))), 7, dtype=np.int16)
+
+
+@pytest.mark.asyncio
+async def test_a_sound_asked_for_mid_reply_plays_after_the_held_audio(monkeypatch: Any) -> None:
+    """The reply is held when its tool call asks for a sound: the reply goes first, the sound straight after it."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_audio(0.4))
+    await _until(lambda: handler._holding)
+    sound = _sound(0.5)
+    handler.queue_effect(handler.SAMPLE_RATE, sound)
+    assert not handler._holding
+    assert _queued_sizes(handler) == [6400, 8000]
+    assert handler.output_queue._queue[-1][1] is sound
+    assert handler.playback_frame_epochs[id(sound)] == handler.playback_epoch
+    assert handler.playback_pending_frames == 2
+    # The follow-up reply's audio plays after the sound, held as any reply's while the sound plays.
+    conn.push(_audio(0.2, "r2"), _FakeEvent("response.output_audio.done", response_id="r2"))
+    await _until(lambda: len(_queued_sizes(handler)) == 3)
+    assert _queued_sizes(handler) == [6400, 8000, 3200]
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_a_sound_is_never_held_back(monkeypatch: Any) -> None:
+    """With nothing held, a sound shorter than any prebuffer is queued at once, behind the audio already queued."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    sound = _sound(0.1)
+    handler.queue_effect(handler.SAMPLE_RATE, sound)
+    assert _queued_sizes(handler) == [1600] and not handler._holding
+    conn.push(_audio(1.2))  # a reply after it: its own prebuffer, then behind the sound
+    await _until(lambda: len(_queued_sizes(handler)) == 2)
+    assert _queued_sizes(handler) == [1600, 19200]
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_a_sound_queued_while_flushed_audio_is_held_plays_alone(monkeypatch: Any) -> None:
+    """Audio held from before a flush is dropped, not played ahead of the sound."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_audio(0.4))
+    await _until(lambda: handler._holding)
+    handler.playback_epoch += 1  # a flush of the player
+    handler.playback_pending_frames = 0
+    handler.queue_effect(handler.SAMPLE_RATE, _sound(0.2))
+    assert _queued_sizes(handler) == [3200] and handler.playback_pending_frames == 1
+    await _end_session(conn, task)
+
+
 @pytest.mark.asyncio
 async def test_a_session_ending_with_held_audio_plays_it(monkeypatch: Any) -> None:
     """The connection closes while a reply is held: what came still plays, as it would have unbuffered."""

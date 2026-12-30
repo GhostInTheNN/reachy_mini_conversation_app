@@ -470,6 +470,8 @@ class Config:
     IDLE_YAWN_MOVE = os.getenv("IDLE_YAWN_MOVE", "tired1").strip()
     IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.6))
     IDLE_AUTO_NAP = _env_flag("IDLE_AUTO_NAP", default=True)
+    # Loudness of the play_sound tool's effects relative to the robot's voice, from 0 (silent) to 1 (as loud).
+    SOUND_EFFECT_VOLUME = min(1.0, _env_float("SOUND_EFFECT_VOLUME", 0.6))
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
     # Optional bearer for HF_REALTIME_CONNECTION_MODE=local; HF_TOKEN is used when unset.
     REALTIME_API_KEY = os.getenv(REALTIME_API_KEY_ENV)
@@ -610,6 +612,7 @@ def refresh_runtime_config_from_env() -> None:
     config.IDLE_YAWN_MOVE = os.getenv("IDLE_YAWN_MOVE", "tired1").strip()
     config.IDLE_YAWN_VOLUME = min(1.0, _env_float("IDLE_YAWN_VOLUME", 0.6))
     config.IDLE_AUTO_NAP = _env_flag("IDLE_AUTO_NAP", default=True)
+    config.SOUND_EFFECT_VOLUME = min(1.0, _env_float("SOUND_EFFECT_VOLUME", 0.6))
 
 
 # Files the app writes into its instance directory, migrated once when the

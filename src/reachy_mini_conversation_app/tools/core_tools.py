@@ -48,6 +48,9 @@ class ToolDependencies:
     nap: Any | None = None
     # TimerBoard from timers.py: the app's kitchen timers. None where the runtime has none.
     timers: Any | None = None
+    # LocalStream from console.py: plays sound effects in turn with the reply's audio (queue_sound, queue_chime).
+    # Injected at runtime by console.py; None where nothing plays them.
+    sounds: Any | None = None
     # NFC accessory reader (injected at runtime by console.py)
     nfc_client: Any | None = None  # NfcDaemonClient
     blank_tag_present: bool = False  # True while a blank NFC tag is on the reader

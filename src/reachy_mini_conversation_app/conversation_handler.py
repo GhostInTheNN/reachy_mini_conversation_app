@@ -124,6 +124,16 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         Called on the stream loop. Backends that measure latency override it.
         """
 
+    def queue_effect(self, sample_rate: int, frame: NDArray[np.int16]) -> None:
+        """Queue a sound effect to play after the audio already queued, like a frame of the reply.
+
+        Called on the stream loop. A flush drops it with the rest. Backends that hold reply audio back override it,
+        to queue it after that audio too.
+        """
+        self.playback_frame_epochs[id(frame)] = self.playback_epoch
+        self.playback_pending_frames += 1  # counted until submitted, as the reply's frames are
+        self.output_queue.put_nowait((sample_rate, frame))
+
     def mic_closed(self) -> None:
         """Forget hearing the user: the microphone stopped reaching the handler (muted, gated or held).
 
