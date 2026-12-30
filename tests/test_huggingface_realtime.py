@@ -3544,6 +3544,40 @@ async def test_a_sound_queued_while_flushed_audio_is_held_plays_alone(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_a_sound_asked_for_early_waits_for_the_rest_of_the_reply(monkeypatch: Any) -> None:
+    """The tool call comes before the reply's audio is all out: the sound plays after all of it, not in the middle."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    conn.push(_FakeEvent("response.created", response=SimpleNamespace(id="r1", metadata=None)), _audio(0.4))
+    await _until(lambda: handler._holding and handler.response_active())
+    sound = _sound(0.5)
+    handler.queue_effect(handler.SAMPLE_RATE, sound)  # an early tool call
+    conn.push(_audio(0.4), _audio(0.4))  # the rest of what it says
+    await _until(lambda: len(_queued_sizes(handler)) == 3)
+    assert _queued_sizes(handler) == [6400, 6400, 6400]
+    conn.push(_FakeEvent("response.output_audio.done", response_id="r1"))
+    await _until(lambda: len(_queued_sizes(handler)) == 4)
+    assert handler.output_queue._queue[-1][1] is sound
+    await _end_session(conn, task)
+
+
+@pytest.mark.asyncio
+async def test_a_sound_waiting_for_the_reply_is_dropped_by_an_interruption(monkeypatch: Any) -> None:
+    """The user barges in before the reply's audio is done: the sound waiting for it never plays."""
+    handler, conn, task = await _buffer_session(monkeypatch)
+    handler._clear_queue = AsyncMock(
+        side_effect=lambda: setattr(handler, "playback_epoch", handler.playback_epoch + 1)
+    )
+    conn.push(_FakeEvent("response.created", response=SimpleNamespace(id="r1", metadata=None)), _audio(0.4))
+    await _until(lambda: handler._holding and handler.response_active())
+    handler.queue_effect(handler.SAMPLE_RATE, _sound(0.5))
+    await handler._interrupt_playback()
+    conn.push(_FakeEvent("response.output_audio.done", response_id="r1"), _FakeEvent("response.done"))
+    await asyncio.sleep(0.05)
+    await _end_session(conn, task)
+    assert _queued_seconds(handler) == 0.0 and handler._effects_after_reply == []
+
+
+@pytest.mark.asyncio
 async def test_a_session_ending_with_held_audio_plays_it(monkeypatch: Any) -> None:
     """The connection closes while a reply is held: what came still plays, as it would have unbuffered."""
     handler, conn, task = await _buffer_session(monkeypatch)

@@ -235,6 +235,11 @@ class LocalStream:
 
     def _install_handler(self, handler: ConversationHandler) -> None:
         """Set the active handler and wire LocalStream-owned helpers into it."""
+        # Sounds queued on the handler replaced never play.
+        self._queued_effects.clear()
+        for hold in self._effect_holds:
+            hold.cancel()
+        self._effect_holds.clear()
         self.handler = handler
         self.handler._clear_queue = self.clear_audio_queue
         self.handler.greeting_gate = self._greeting_gate
@@ -430,6 +435,7 @@ class LocalStream:
         already queued or held back, and before the audio that comes next. ``volume`` is as for ``play_effect``.
         Called on the stream loop; decoding runs off it.
         """
+        handler, epoch = self.handler, self.handler.playback_epoch
         try:
             sample_rate = self._robot.media.get_output_audio_samplerate()
             samples = await asyncio.to_thread(_effect_samples, path, volume, sample_rate)
@@ -437,6 +443,9 @@ class LocalStream:
             logger.warning("Could not play %s: %s", path, e)
             return 0.0
         if samples is None:
+            return 0.0
+        if handler is not self.handler or epoch != handler.playback_epoch:
+            logger.info("Not playing %s: the reply it went with was interrupted", path)
             return 0.0
         return self._queue_effect(sample_rate, samples)
 
@@ -1261,7 +1270,9 @@ class LocalStream:
                 alarms = self._tool_deps.alarms if self._tool_deps is not None else None
                 if alarms is not None:
                     # Once playback runs: an alarm missed while the app was down chimes and is announced.
-                    self._tasks.append(asyncio.create_task(alarms.run(self.conversation_busy), name="alarm-clock"))
+                    self._tasks.append(
+                        asyncio.create_task(alarms.run(self.conversation_busy), name="alarm-clock")
+                    )
                 await asyncio.gather(*self._tasks)
             except asyncio.CancelledError:
                 logger.info("Tasks cancelled during shutdown")

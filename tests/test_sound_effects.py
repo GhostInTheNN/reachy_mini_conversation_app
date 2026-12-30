@@ -296,3 +296,28 @@ async def test_a_sound_from_before_a_flush_is_skipped_and_forgotten(monkeypatch:
     await _play_out(stream, handler)
     assert pushed == [] and stream._queued_effects == {}
     nap.hold_mic_for.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_sound_decoded_across_an_interruption_is_not_queued(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user interrupts while the sound is decoded: it would play into their turn, so it is not queued."""
+    stream, handler, _pushed, _nap = _stream()
+
+    def decode_then_flush(path: str, rate: int) -> np.ndarray:
+        handler.playback_epoch += 1  # a flush on the stream loop, meanwhile
+        return np.full(1600, 0.5, dtype=np.float32)
+
+    monkeypatch.setattr(console_mod, "decode_sound_file", decode_then_flush)
+    assert await stream.queue_sound("/sounds/count.wav", 1.0) == 0.0
+    assert handler.output_queue.empty() and stream._queued_effects == {}
+
+
+@pytest.mark.asyncio
+async def test_a_new_handler_forgets_the_old_ones_sounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sounds queued on a handler that is replaced never play: the stream stops tracking them."""
+    monkeypatch.setattr(console_mod, "decode_sound_file", lambda path, rate: np.full(1600, 0.5, dtype=np.float32))
+    stream, _handler, _pushed, _nap = _stream()
+    await stream.queue_sound("/sounds/count.wav", 1.0)
+    assert len(stream._queued_effects) == 1
+    stream._install_handler(_handler())
+    assert stream._queued_effects == {} and stream._effect_holds == []

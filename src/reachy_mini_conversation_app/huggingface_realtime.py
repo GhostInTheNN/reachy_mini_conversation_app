@@ -430,6 +430,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._replies_buffered = 0
         self._audio_awaited = False
         self._gestures_awaiting_audio: list[tuple[str, float]] = []
+        # Sound effects (play_sound) asked for while a response still streams its audio: (rate, frame, epoch).
+        self._effects_after_reply: list[tuple[int, NDArray[np.int16], int]] = []
         # The latest reply's first frame, until it reaches the speaker, and when that reply was created.
         self._first_frame_id: int | None = None
         self._timed_response_id: str | None = None
@@ -693,21 +695,36 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self.playback_pending_frames = max(0, self.playback_pending_frames - len(self._held_audio))
         self._held_epoch = -1
         self._gestures_awaiting_audio.clear()
+        self._effects_after_reply.clear()
         self._release_held_audio()
 
     def queue_effect(self, sample_rate: int, frame: NDArray[np.int16]) -> None:
-        """Queue a sound effect after the reply audio already queued or held: held audio is sent on first.
+        """Queue a sound effect after the reply's audio: all of it, once a response under way has sent its last.
 
-        The model asks for a sound (play_sound) in a tool call, which comes after what it says in that response:
-        the audio held then is all that comes before the sound. It goes to playback now and the sound after it;
-        audio arriving later plays after the sound (a new reply's is held again as usual, while the sound plays).
-        The sound itself is never held: it is whole, and has no stream to smooth.
+        The model asks for a sound (play_sound) in a tool call, which a server may send before the audio of what it
+        says in that response is all out (an early tool call). So while a response is under way the sound waits for
+        its audio to be done; then the held audio is sent on, and the sound after it. Audio arriving later plays
+        after the sound (a new reply's is held again as usual, while the sound plays). The sound itself is never
+        held: it is whole, and has no stream to smooth. An interruption meanwhile drops it.
         """
+        if self.connection is not None and self.response_active():
+            self._effects_after_reply.append((sample_rate, frame, self.playback_epoch))
+            return
+        self._queue_effect_now(sample_rate, frame)
+
+    def _queue_effect_now(self, sample_rate: int, frame: NDArray[np.int16]) -> None:
         if self._holding:
             self._release_held_audio()
         super().queue_effect(sample_rate, frame)
         # The next sentence's gesture waits for the sound too.
         self._reply_audio_ends_at = max(time.monotonic(), self._reply_audio_ends_at) + frame.size / sample_rate
+
+    def _queue_effects_after_reply(self) -> None:
+        """Queue the sounds that waited for the reply's audio; drop those from before a flush."""
+        waiting, self._effects_after_reply = self._effects_after_reply, []
+        for sample_rate, frame, epoch in waiting:
+            if epoch == self.playback_epoch:
+                self._queue_effect_now(sample_rate, frame)
 
     def _next_prebuffer_s(self) -> float:
         """Return how much of the next reply's audio to hold: more for the session's first reply."""
@@ -2028,6 +2045,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             continue
                         if event.response_id == self._buffered_response_id:
                             self._release_held_audio()  # all of it is here: shorter than the prebuffer
+                        self._queue_effects_after_reply()
                         self.deps.movement_manager.set_speaking(False)
                         logger.debug("response completed")
 
@@ -2067,6 +2085,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             self._active_response_id = None
                         if event.response.id == self._buffered_response_id:
                             self._release_held_audio()  # in case its audio.done never came
+                        self._queue_effects_after_reply()  # a response with no audio sends no audio.done
                         self._play_gestures_awaiting_audio()  # none should be left; never lose one
                         # Doesn't mean the audio is done playing
                         # Resume tracking for responses that emit no audio (text-only / tool-only).
@@ -2345,6 +2364,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._active_response_id = None
                 self._audio_response_id = None
                 self._release_held_audio()  # what came plays, as it would have unbuffered
+                self._queue_effects_after_reply()
                 self._gestures_awaiting_audio.clear()  # one whose audio never came must not fire next session
                 self._buffered_response_id = None
                 self._replies_buffered = 0  # the next session's first reply gets the longer prebuffer
