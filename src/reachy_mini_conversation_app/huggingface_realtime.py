@@ -446,7 +446,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if deps.timers is not None:
             deps.timers.set_announcer(self.announce)
         if deps.alarms is not None:
-            deps.alarms.set_announcer(self.announce)
+            deps.alarms.set_announcer(self.announce, ready=self.can_announce)
         self._session_restart_requested = False
         # True from a successful tag write until the switch: blocks new responses.
         self._nfc_transition: bool = False
@@ -1347,6 +1347,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             await sounds.queue_chime()
         except Exception as e:
             logger.warning("Could not ring the chime: %s", e)
+
+    def can_announce(self) -> bool:
+        """Return True if ``announce`` could speak right now: a session is up, and this handler still announces."""
+        return (
+            self.connection is not None
+            and not self._nfc_transition
+            and not self._finishing_speech
+            and not self._announcer_replaced()
+        )
 
     def _announcer_replaced(self) -> bool:
         """Return True once a newer handler announces the timers and alarms (this one was replaced)."""

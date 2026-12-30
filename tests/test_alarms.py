@@ -1359,3 +1359,45 @@ def test_timedatectl_is_read(
         alarms_module.subprocess, "run", MagicMock(return_value=MagicMock(returncode=code, stdout=out))
     )
     assert alarms_module._ntp_synchronized() is expected
+
+
+@pytest.mark.asyncio
+async def test_a_retry_neither_wakes_nor_chimes_until_it_can_speak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Backend down: the robot gets up and chimes once; napped again, retries stay silent until a session is up."""
+    monkeypatch.setattr(alarms_module, "RETRY_S", 0.0)
+    nap = _Nap()
+    nap.napping = True
+    chimes: list[float] = []
+
+    async def chime() -> float:
+        chimes.append(1.2)
+        return 1.2
+
+    alarm_clock, wall, announcer = _clock(tmp_path, nap=nap)
+    session_up = False
+    alarm_clock.set_announcer(announcer, ready=lambda: session_up)
+    alarm_clock._chime = chime
+    announcer.result = False
+    alarm_clock.add_reminder(_local("2026-12-29 07:00"), "stretch")
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    assert (nap.wakes, len(chimes), len(announcer.said)) == (1, 1, 1)  # the first attempt: up, chime, tried
+
+    nap.nap()  # the user puts the robot down for a nap
+    for minute in range(1, 4):  # retries while the backend is still down
+        wall.set(f"2026-12-29 07:0{minute}")
+        alarm_clock._fire_due(wall.now)
+        await _settle(alarm_clock)
+    assert (nap.wakes, len(chimes), len(announcer.said)) == (1, 1, 1)  # silent: no wake, no chime, nothing said
+    assert [entry.id for entry in alarm_clock.entries()] == ["r1"]
+
+    session_up, announcer.result = True, True
+    wall.set("2026-12-29 07:05")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    assert nap.napping and nap.wakes == 1  # said lying down: a retry never gets the robot up
+    assert len(chimes) == 2 and len(announcer.said) == 2 and "missed" in announcer.said[1]
+    assert alarm_clock.entries() == []

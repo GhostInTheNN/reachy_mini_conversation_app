@@ -524,6 +524,7 @@ class AlarmClock:
         entries, self._next_id = self._store.load()
         self._entries: dict[str, Entry] = {entry.id: entry for entry in entries}
         self._announcer: Announcer | None = None
+        self._announcer_ready: Callable[[], bool] | None = None
         self._busy: Callable[[], bool] = lambda: False
         # Rings the chime on the playback path (LocalStream.queue_chime); None: the announcer rings it.
         self._chime: Callable[[], Awaitable[float]] | None = None
@@ -553,9 +554,13 @@ class AlarmClock:
 
     # --- the conversation ---
 
-    def set_announcer(self, announcer: Announcer | None) -> None:
-        """Make ``announcer`` say the alarms and reminders from now on (the active conversation handler's)."""
+    def set_announcer(self, announcer: Announcer | None, ready: Callable[[], bool] | None = None) -> None:
+        """Make ``announcer`` say the alarms and reminders from now on (the active conversation handler's).
+
+        ``ready()`` is True while it can speak at once (a session is up); a retry is only made then.
+        """
         self._announcer = announcer
+        self._announcer_ready = ready
 
     def announces_with(self, announcer: Announcer) -> bool:
         """Return True if ``announcer`` is the one alarms are announced with."""
@@ -854,7 +859,7 @@ class AlarmClock:
             entry.firing = None
             self._drop_if_done(entry)
             return True
-        self._start_firing(entry, went_off, late=True)
+        self._start_firing(entry, went_off, late=True, retry=True)
         return False
 
     def _clock_set_back(self, now: datetime, by_s: float) -> None:
@@ -889,7 +894,7 @@ class AlarmClock:
             self._entries.pop(entry.id, None)
             self._retry_after.pop(entry.id, None)
 
-    def _done_firing(self, entry: Entry, said: bool) -> None:
+    def _done_firing(self, entry: Entry, said: bool, quietly: bool = False) -> None:
         """After ``entry`` fired: forget a one-off once said (rung); else try again later, as missed."""
         if entry.firing is None or entry.cancelled or self._closed:
             return  # closed: kept as firing, it is said as missed at the next start if still recent
@@ -897,24 +902,32 @@ class AlarmClock:
             entry.firing = None
             self._drop_if_done(entry)
         else:
-            logger.warning(
+            log = logger.debug if quietly else logger.warning
+            log(
                 "%s %s could not be said; trying again as missed in %.0f s", entry.kind.capitalize(), entry.id, RETRY_S
             )
             self._retry_after[entry.id] = time.monotonic() + RETRY_S
+            if quietly:
+                return  # nothing changed
         self._save()
 
-    def _start_firing(self, entry: Entry, at: datetime, late: bool) -> None:
-        """Fire ``entry`` on its own task, after any firing before it."""
+    def _start_firing(self, entry: Entry, at: datetime, late: bool, retry: bool = False) -> None:
+        """Fire ``entry`` on its own task, after any firing before it; ``retry``: a one-off not said the first time."""
         self._active += 1
         self._active_ids.add(entry.id)
         loop = self._loop = asyncio.get_running_loop()
-        task = loop.create_task(self._fire(entry, at, late), name=f"alarm-{entry.id}")
+        task = loop.create_task(self._fire(entry, at, late, retry), name=f"alarm-{entry.id}")
         self._firing.add(task)
         task.add_done_callback(self._firing.discard)
 
-    async def _fire(self, entry: Entry, at: datetime, late: bool) -> None:
-        """Wait for its turn and a quiet moment, get the robot up, then say it once or ring it."""
+    async def _fire(self, entry: Entry, at: datetime, late: bool, retry: bool = False) -> None:
+        """Wait for its turn and a quiet moment, get the robot up, then say it once or ring it.
+
+        A ``retry`` (said once more, as missed) neither wakes the robot, which may have been put down for a nap
+        since, nor chimes, unless the conversation can speak right now: else it waits for the next retry.
+        """
         said = False
+        quiet_retry = False
         try:
             if self._fire_lock is None:
                 self._fire_lock = asyncio.Lock()
@@ -937,8 +950,11 @@ class AlarmClock:
                     elif rings and stop is not None:
                         await self._wake()
                         said = await self._ring(entry, at, stop)
-                    elif not rings and not entry.cancelled and not self._closed:
-                        await self._wake()
+                    elif retry and not self._can_speak():
+                        quiet_retry = True  # nobody to say it: no chime, no wake; the next retry tries again
+                    elif not entry.cancelled and not self._closed:
+                        if not retry:
+                            await self._wake()
                         await self._ring_chime()
                         said = await self._announce(
                             self._said(entry, at, late), lambda: not entry.cancelled and not self._closed
@@ -956,7 +972,7 @@ class AlarmClock:
             self._active_ids.discard(entry.id)
             self._active_until = time.monotonic()
             try:
-                self._done_firing(entry, said)
+                self._done_firing(entry, said, quietly=quiet_retry)
             except Exception:
                 logger.exception("Could not finish firing %s %s", entry.kind, entry.id)
 
@@ -1020,6 +1036,17 @@ class AlarmClock:
         if not stop.is_set() and not entry.cancelled and not self._closed:
             logger.info("Alarm %s rang for %.0f s unanswered; it stops", entry.id, config.ALARM_RING_MAX_S)
         return announced or (stop.is_set() and not self._closed)
+
+    def _can_speak(self) -> bool:
+        """Return True if the conversation can say something right now (no ``ready`` known: assume so)."""
+        if self._announcer is None:
+            return False
+        ready = self._announcer_ready
+        try:
+            return ready is None or bool(ready())
+        except Exception as e:
+            logger.warning("Could not tell whether the conversation can speak: %s", e)
+            return False
 
     async def _ring_chime(self) -> None:
         """Ring the chime on the playback path, if the clock rings it itself (see ``run``)."""

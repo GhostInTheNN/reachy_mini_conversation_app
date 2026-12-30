@@ -378,6 +378,24 @@ def test_the_handler_announces_the_alarms(tmp_path: Path) -> None:
     assert first._announcer_replaced() and not second._announcer_replaced()
 
 
+def test_the_alarm_clock_knows_when_the_handler_can_speak(tmp_path: Path) -> None:
+    """Ready only with a session up, outside an NFC switch and the goodbye, while it still announces."""
+    alarms = AlarmClock(tmp_path / "alarms.json")
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), alarms=alarms)
+    first = HuggingFaceRealtimeHandler(deps)
+    assert not alarms._can_speak()  # no session yet
+    first.connection = MagicMock()
+    assert alarms._can_speak()
+    first._nfc_transition = True
+    assert not alarms._can_speak()
+    first._nfc_transition = False
+    first._finishing_speech = True
+    assert not alarms._can_speak()
+    first._finishing_speech = False
+    HuggingFaceRealtimeHandler(deps)  # a newer handler, no session yet, takes over
+    assert not first.can_announce() and not alarms._can_speak()
+
+
 def test_an_alarm_going_off_counts_as_interaction_for_the_idle_routine(tmp_path: Path) -> None:
     """The stream's last interaction is the alarm's activity when that is later than the conversation's."""
     alarms = MagicMock()
