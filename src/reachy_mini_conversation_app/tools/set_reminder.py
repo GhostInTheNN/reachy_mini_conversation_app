@@ -82,6 +82,8 @@ class SetReminder(Tool):
                 at, _clock = resolve_time(time_text, str(day) if day else None, now, local_zone())
             except ValueError as e:
                 return {"error": str(e)}
+            except OverflowError:  # a date at the calendar's end, past resolve_time's own checks
+                return {"error": "that date is out of range; give one within the next year"}
         else:
             return {"error": "give a time (HH:MM, with a day) or a delay (in_minutes, in_hours)"}
         reminder = deps.alarms.add_reminder(at, text)

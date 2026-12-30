@@ -223,6 +223,24 @@ def test_impossible_tool_times_are_refused(time_text: str, day: str | None, mess
         resolve_time(time_text, day, _local("2026-12-29 08:00"), NEW_YORK)
 
 
+@pytest.mark.parametrize("zone", ["America/New_York", "Pacific/Kiritimati", "Etc/GMT+12"])
+@pytest.mark.parametrize(
+    ("time_text", "day"),
+    [
+        ("9999-12-31T23:59", None),
+        ("9999-12-31T23:59-12:00", None),
+        ("0001-01-01T00:00", None),
+        ("0001-01-01T00:00+14:00", None),
+        ("23:59", "9999-12-31"),
+        ("00:00", "0001-01-01"),
+    ],
+)
+def test_dates_at_the_ends_of_the_calendar_are_refused(time_text: str, day: str | None, zone: str) -> None:
+    """Years away, past or ahead, in any zone: a ValueError that says why, never an OverflowError."""
+    with pytest.raises(ValueError, match="already passed|more than a year|out of range"):
+        resolve_time(time_text, day, _local("2026-12-29 08:00"), ZoneInfo(zone))
+
+
 def test_when_is_said_naturally() -> None:
     """Today, tomorrow, a weekday this week, then a date."""
     now = _local("2026-12-29 06:00")

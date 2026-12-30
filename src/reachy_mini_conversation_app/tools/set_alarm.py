@@ -70,6 +70,8 @@ class SetAlarm(Tool):
                 at = next_occurrence(clock, days, zone, at - timedelta(seconds=1))
         except ValueError as e:
             return {"error": str(e)}
+        except OverflowError:  # a date at the calendar's end, past resolve_time's own checks
+            return {"error": "that date is out of range; give one within the next year"}
         alarm = deps.alarms.add_alarm(at, label, clock, days)
         if isinstance(alarm, str):
             return {"error": alarm}

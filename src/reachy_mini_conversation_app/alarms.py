@@ -204,9 +204,13 @@ def _parse_day(text: str, clock: tuple[int, int], now: datetime, zone: tzinfo) -
     if weekday is not None:
         return next_occurrence(clock, (weekday,), zone, now)
     try:
-        return wall_time(date.fromisoformat(raw), clock, zone)
+        named = date.fromisoformat(raw)
     except ValueError:
         pass
+    else:
+        if named.year > today.year + 2:  # out of reach, and near enough the calendar's end to overflow
+            raise ValueError("that is more than a year away")
+        return wall_time(named, clock, zone)
     raise ValueError(f"{text!r} is not a day; give today, tomorrow, a weekday or a date like 2027-01-31")
 
 
@@ -215,8 +219,15 @@ def resolve_time(time_text: str, day: str | None, now: datetime, zone: tzinfo) -
 
     ``time_text`` is a local ISO date and time ("2027-01-31T07:30") or a time of day ("07:30"); a time of day falls
     on ``day`` (today, tomorrow, a weekday or a date), or when it next comes round. An ISO time with an offset is
-    taken as that instant.
+    taken as that instant. Raises ValueError, with a reason the model can pass on, for anything else.
     """
+    try:
+        return _resolve_time(time_text, day, now, zone)
+    except OverflowError as e:  # a date near the ends of the calendar (year 1 or 9999)
+        raise ValueError("that date is out of range; give one within the next year") from e
+
+
+def _resolve_time(time_text: str, day: str | None, now: datetime, zone: tzinfo) -> tuple[datetime, tuple[int, int]]:
     raw = time_text.strip()
     if not raw:
         raise ValueError("give a time, e.g. 07:30, or a date and time, e.g. 2027-01-31T07:30")
@@ -226,6 +237,10 @@ def resolve_time(time_text: str, day: str | None, now: datetime, zone: tzinfo) -
             parsed = datetime.fromisoformat(raw)
         except ValueError as e:
             raise ValueError(f"{time_text!r} is not a date and time like 2027-01-31T07:30") from e
+        if parsed.year > now.year + 2:  # out of reach, and near enough the calendar's end to overflow
+            raise ValueError("that is more than a year away")
+        if parsed.year < now.year - 2:
+            raise ValueError(f"{time_text!r} has already passed")
         if parsed.tzinfo is None:
             clock = (parsed.hour, parsed.minute)
             at = wall_time(parsed.date(), clock, zone)

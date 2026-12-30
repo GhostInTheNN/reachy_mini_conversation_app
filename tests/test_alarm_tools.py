@@ -128,6 +128,8 @@ async def test_set_a_repeating_alarm(tmp_path: Path, now: str, kwargs: dict[str,
         ({"time": "07:00", "day": "yesterday"}, "not a day"),
         ({"time": "05:00", "day": "today"}, "already passed"),
         ({"time": "07:00", "repeat": "fortnightly"}, "not a weekday"),
+        ({"time": "9999-12-31T23:59"}, "more than a year"),
+        ({"time": "23:59", "day": "9999-12-31", "repeat": "daily"}, "more than a year"),
         ({}, "give a time"),
     ],
 )
@@ -174,6 +176,20 @@ async def test_set_a_reminder_at_a_time(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [SetAlarm, SetReminder])
+async def test_an_overflow_is_refused_not_raised(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: Any) -> None:
+    """A date the calendar cannot hold, past the checks: an error for the model, nothing set."""
+
+    def overflow(*_args: Any) -> Any:
+        raise OverflowError("date value out of range")
+
+    monkeypatch.setattr(f"reachy_mini_conversation_app.tools.{tool.name}.resolve_time", overflow)
+    deps, alarms = _deps(tmp_path)
+    result = await tool()(deps, text="x", time="07:00")
+    assert "out of range" in result["error"] and alarms.entries() == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
@@ -185,6 +201,8 @@ async def test_set_a_reminder_at_a_time(tmp_path: Path) -> None:
         ({"text": "x", "in_minutes": float("nan")}, "must be a number"),
         ({"text": "x", "in_minutes": 0}, "more than 0"),
         ({"text": "x", "in_hours": 24 * 400}, "more than a year"),
+        ({"text": "x", "in_hours": 1e308, "in_minutes": 1e308}, "more than a year"),
+        ({"text": "x", "time": "9999-12-31T23:59"}, "more than a year"),
         ({"text": "x", "time": "05:00", "day": "today"}, "already passed"),
     ],
 )
