@@ -35,7 +35,7 @@ import json
 import time
 import asyncio
 import logging
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Awaitable
 from pathlib import Path
 from datetime import UTC, date, tzinfo, datetime, timedelta
 from dataclasses import field, dataclass
@@ -426,6 +426,9 @@ class AlarmClock:
         self._entries: dict[str, Entry] = {entry.id: entry for entry in entries}
         self._announcer: Announcer | None = None
         self._busy: Callable[[], bool] = lambda: False
+        # Rings the chime on the playback path (LocalStream.queue_chime); None: the announcer rings it.
+        self._chime: Callable[[], Awaitable[float]] | None = None
+        self._announcing: set[asyncio.Task[bool]] = set()
         self._fire_lock: asyncio.Lock | None = None
         self._firing: set[asyncio.Task[None]] = set()
         self._ringing: Entry | None = None
@@ -554,13 +557,19 @@ class AlarmClock:
 
     # --- the scheduler ---
 
-    async def run(self, busy: Callable[[], bool] | None = None) -> None:
+    async def run(
+        self, busy: Callable[[], bool] | None = None, chime: Callable[[], Awaitable[float]] | None = None
+    ) -> None:
         """Fire what is due, checking about every second, until cancelled; first, what was missed while down.
 
-        ``busy()`` is True while a conversation turn is under way (``LocalStream.conversation_busy``).
+        ``busy()`` is True while a conversation turn is under way (``LocalStream.conversation_busy``). ``chime()``
+        rings the chime (``LocalStream.queue_chime``): the alarms ring it themselves, so an alarm is heard even
+        while the conversation's backend is down and nothing can be announced.
         """
         if busy is not None:
             self._busy = busy
+        if chime is not None:
+            self._chime = chime
         try:
             self._catch_up()
         except Exception:
@@ -609,7 +618,8 @@ class AlarmClock:
 
     def _fire_due(self, now: datetime) -> None:
         """Fire what is due by ``now``; drop (or move on) what is later than the grace period."""
-        grace = timedelta(minutes=config.REMINDER_MISSED_GRACE_MIN)
+        # Never less than a moment's hold-up: a grace of 0 turns off announcing what was missed while down only.
+        grace = max(timedelta(minutes=config.REMINDER_MISSED_GRACE_MIN), timedelta(seconds=LATE_AFTER_S))
         changed = False
         for entry in self.entries():
             at = entry.next_at()
@@ -682,6 +692,7 @@ class AlarmClock:
                     if rings and self._ring_stop is not None:
                         await self._ring(entry, at, self._ring_stop)
                     elif not rings and not entry.cancelled:
+                        await self._ring_chime()
                         await self._announce(self._said(entry, at, late), lambda: not entry.cancelled)
                 finally:
                     if rings:
@@ -714,15 +725,26 @@ class AlarmClock:
             logger.warning("Could not wake from the nap: %s", result["error"])
 
     async def _ring(self, entry: Entry, at: datetime, stop: asyncio.Event) -> None:
-        """Ring ``entry``: chime and announce, again every ``RING_INTERVAL_S``, until ``stop``, a cancel or time's up."""
+        """Ring ``entry``: chime and announce, again every ``RING_INTERVAL_S``, until ``stop``, a cancel or time's up.
+
+        The chime rings every round; a new announcement is asked for once the last one is done, so an announcer
+        still waiting for the conversation (its backend down) does not silence the alarm.
+        """
         ends = time.monotonic() + config.ALARM_RING_MAX_S
         rounds = 0
-        while not stop.is_set() and not entry.cancelled and time.monotonic() < ends:
+        announcing: asyncio.Task[bool] | None = None
+
+        def still_wanted() -> bool:
+            return not stop.is_set() and not entry.cancelled and time.monotonic() < ends
+
+        while still_wanted():
             round_began = time.monotonic()
-            await self._announce(
-                self._said(entry, at, late=False, again=rounds > 0),
-                lambda: not stop.is_set() and not entry.cancelled and time.monotonic() < ends,
-            )
+            await self._ring_chime()
+            if announcing is None or announcing.done():
+                text = self._said(entry, at, late=False, again=rounds > 0)
+                announcing = asyncio.get_running_loop().create_task(self._announce(text, still_wanted))
+                self._announcing.add(announcing)
+                announcing.add_done_callback(self._announcing.discard)
             rounds += 1
             # The next round once this one's reply has played and nobody speaks, RING_INTERVAL_S after it began.
             next_round = round_began + RING_INTERVAL_S
@@ -734,6 +756,15 @@ class AlarmClock:
         if not stop.is_set() and not entry.cancelled:
             logger.info("Alarm %s rang for %.0f s unanswered; it stops", entry.id, config.ALARM_RING_MAX_S)
 
+    async def _ring_chime(self) -> None:
+        """Ring the chime on the playback path, if the clock rings it itself (see ``run``)."""
+        if self._chime is None:
+            return
+        try:
+            await self._chime()
+        except Exception as e:
+            logger.warning("Could not ring the chime: %s", e)
+
     def _stop_ringing(self) -> None:
         """Stop the ring now: its rounds end, and it no longer counts as ringing (a second "stop" finds none)."""
         if self._ring_stop is not None:
@@ -743,12 +774,15 @@ class AlarmClock:
         self._ringing = None
 
     async def _announce(self, text: str, still_wanted: Callable[[], bool]) -> bool:
-        """Have the conversation say ``text`` after the chime; the handler that took over tries if one did."""
+        """Have the conversation say ``text`` (the announcer rings the chime first, unless the clock does).
+
+        If the announcer gives up because a newer handler took over, that one tries.
+        """
         tried: list[Announcer] = []
         while still_wanted() and (announcer := self._announcer) is not None and announcer not in tried:
             tried.append(announcer)
             try:
-                if await announcer(text, still_wanted, chime=True):
+                if await announcer(text, still_wanted, chime=self._chime is None):
                     return True
             except Exception as e:
                 logger.error("Announcing failed: %s", e)

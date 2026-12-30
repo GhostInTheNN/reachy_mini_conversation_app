@@ -98,13 +98,26 @@ async def test_set_an_alarm_for_tomorrow(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_set_a_repeating_alarm(tmp_path: Path) -> None:
-    """On weekdays from the next one: the day given is not needed, and the alarm says it repeats."""
-    deps, alarms = _deps(tmp_path, "2026-12-29 08:00")
-    result = await SetAlarm()(deps, time="6:30", day="sunday", repeat="weekdays")
-    assert result["repeats"] == "weekdays" and result["when"] == "tomorrow at 06:30"
+@pytest.mark.parametrize(
+    ("now", "kwargs", "when"),
+    [
+        ("2026-12-29 08:00", {"repeat": "weekdays"}, "tomorrow at 06:30"),  # Tuesday: Wednesday
+        ("2027-01-01 22:00", {"repeat": "weekdays"}, "Monday at 06:30"),  # Friday night: not Saturday
+        ("2026-12-28 08:00", {"repeat": "weekends"}, "Saturday at 06:30"),  # Monday: not Tuesday
+        ("2026-12-29 08:00", {"repeat": "weekdays", "day": "sunday"}, "Monday at 06:30"),  # from Sunday on
+        ("2026-12-29 08:00", {"repeat": "daily", "time": "2027-01-15T06:30"}, "Friday 15 January 2027 at 06:30"),
+    ],
+)
+async def test_set_a_repeating_alarm(tmp_path: Path, now: str, kwargs: dict[str, Any], when: str) -> None:
+    """A repeating alarm first rings on the first of its days from the time given on, and says it repeats."""
+    deps, alarms = _deps(tmp_path, now)
+    result = await SetAlarm()(deps, **{"time": "6:30", **kwargs})
+    assert result["when"] == when
     entry = alarms.entries()[0]
-    assert entry.days == WORKDAYS and entry.clock == (6, 30)
+    assert entry.days and entry.clock == (6, 30)
+    assert entry.due is not None and entry.due.astimezone(NEW_YORK).weekday() in entry.days
+    if kwargs["repeat"] == "weekdays":
+        assert result["repeats"] == "weekdays" and entry.days == WORKDAYS
 
 
 @pytest.mark.asyncio
@@ -195,9 +208,9 @@ async def test_the_list_is_soonest_first_and_shows_what_rings(tmp_path: Path) ->
     await SetReminder()(deps, text="call mum", time="18:00")
     listed = await ListAlarmsAndReminders()(deps)
     assert listed["count"] == 2
-    assert [item["id"] for item in listed["alarms_and_reminders"]] == ["a1", "r2"]  # a repeat starts at its next
-    assert listed["alarms_and_reminders"][0]["repeats"] == "every day"
-    await _ring(alarms, alarms.entries()[0])
+    assert [item["id"] for item in listed["alarms_and_reminders"]] == ["r2", "a1"]
+    assert listed["alarms_and_reminders"][1]["repeats"] == "every day"
+    await _ring(alarms, alarms.entries()[1])
     listed = await ListAlarmsAndReminders()(deps)
     assert listed["ringing"]["status"] == "ringing now"
     alarms.stop()
@@ -280,6 +293,7 @@ async def test_snooze_for_the_usual_time_or_as_asked(tmp_path: Path, monkeypatch
         ("ALARM_RING_MAX_S", "2", 10.0),  # at least one round
         ("ALARM_SNOOZE_MIN", None, 9.0),
         ("ALARM_SNOOZE_MIN", "0.1", 1.0),
+        ("ALARM_SNOOZE_MIN", "90", 60.0),  # snooze_alarm's longest
         ("REMINDER_MISSED_GRACE_MIN", None, 60.0),
         ("REMINDER_MISSED_GRACE_MIN", "0", 0.0),
         ("ALARMS_ENABLED", None, True),

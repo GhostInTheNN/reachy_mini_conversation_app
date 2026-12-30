@@ -1,7 +1,14 @@
 import logging
 from typing import Any, Dict
+from datetime import timedelta
 
-from reachy_mini_conversation_app.alarms import MAX_TEXT_CHARS, local_zone, parse_repeat, resolve_time
+from reachy_mini_conversation_app.alarms import (
+    MAX_TEXT_CHARS,
+    local_zone,
+    parse_repeat,
+    resolve_time,
+    next_occurrence,
+)
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 
@@ -31,7 +38,7 @@ class SetAlarm(Tool):
                 "type": "string",
                 "description": (
                     "The day of an HH:MM time: 'today', 'tomorrow', a weekday like 'friday', or 'YYYY-MM-DD'. "
-                    "Not needed with repeat: a repeating alarm starts on the next of its days."
+                    "With repeat, optional: a repeating alarm starts on the first of its days from then on."
                 ),
             },
             "label": {"type": "string", "description": "What the alarm is for, e.g. 'gym'. Optional."},
@@ -56,8 +63,11 @@ class SetAlarm(Tool):
         now = deps.alarms.now()
         try:
             days = parse_repeat(kwargs.get("repeat"))
-            # A repeating alarm starts at its first ring on one of its days; the day given, if any, is ignored.
-            at, clock = resolve_time(time_text, None if days else (str(day) if day else None), now, local_zone())
+            zone = local_zone()
+            at, clock = resolve_time(time_text, str(day) if day else None, now, zone)
+            if days:
+                # A repeating alarm first rings on the first of its days from the time given on.
+                at = next_occurrence(clock, days, zone, at - timedelta(seconds=1))
         except ValueError as e:
             return {"error": str(e)}
         alarm = deps.alarms.add_alarm(at, label, clock, days)

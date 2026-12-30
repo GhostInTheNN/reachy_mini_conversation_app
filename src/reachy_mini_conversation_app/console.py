@@ -1271,7 +1271,7 @@ class LocalStream:
                 if alarms is not None:
                     # Once playback runs: an alarm missed while the app was down chimes and is announced.
                     self._tasks.append(
-                        asyncio.create_task(alarms.run(self.conversation_busy), name="alarm-clock")
+                        asyncio.create_task(alarms.run(self.conversation_busy, self.queue_chime), name="alarm-clock")
                     )
                 await asyncio.gather(*self._tasks)
             except asyncio.CancelledError:

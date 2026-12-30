@@ -3,13 +3,13 @@ from typing import Any, Dict
 
 import numpy as np
 
-from reachy_mini_conversation_app.config import config
+from reachy_mini_conversation_app.config import ALARM_MAX_SNOOZE_MIN, config
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 
 logger = logging.getLogger(__name__)
 
-MAX_SNOOZE_MINUTES = 60.0
+MAX_SNOOZE_MINUTES = ALARM_MAX_SNOOZE_MIN
 
 
 class SnoozeAlarm(Tool):

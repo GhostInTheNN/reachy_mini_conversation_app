@@ -838,3 +838,65 @@ async def test_the_scheduler_catches_up_then_fires_on_time(tmp_path: Path, monke
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+async def test_the_clock_rings_its_own_chime_every_round_even_with_no_backend(tmp_path: Path) -> None:
+    """With the backend down the announcement waits for a session: the chime still rings every round."""
+    alarm_clock, wall, _announcer = _clock(tmp_path)
+    chimes: list[float] = []
+    waiting: list[bool] = []
+
+    async def chime() -> float:
+        chimes.append(asyncio.get_running_loop().time())
+        return 1.2
+
+    async def no_session(text: str, still_wanted: Any, *, chime: bool = False) -> bool:
+        waiting.append(chime)
+        while still_wanted():
+            await asyncio.sleep(0.005)
+        return False
+
+    alarm_clock._chime = chime
+    alarm_clock.set_announcer(no_session)
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "", (7, 0))
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _until(lambda: len(chimes) >= 3)
+    assert waiting == [False]  # one announcement asked for, still waiting; the clock chimes, not the announcer
+    alarm_clock.stop()
+    await _settle(alarm_clock)
+    await asyncio.sleep(0.02)
+    assert alarm_clock._announcing == set()  # the waiting announcement gave up with the ring
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_chimes_through_the_clock_when_it_has_one(tmp_path: Path) -> None:
+    """With the stream's chime, a reminder chimes first and the announcer does not chime again."""
+    events: list[Any] = []
+    alarm_clock, wall, _announcer = _clock(tmp_path)
+    announcer = _Announcer(events)
+    alarm_clock.set_announcer(announcer)
+
+    async def chime() -> float:
+        events.append(("chime",))
+        return 1.2
+
+    alarm_clock._chime = chime
+    alarm_clock.add_reminder(_local("2026-12-29 07:00"), "stretch")
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    assert events == [("chime",), ("said", "Reminder: stretch.")] and announcer.chimed == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_grace_of_zero_still_fires_on_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """REMINDER_MISSED_GRACE_MIN=0 only stops late announcements at start: a reminder a second late is said."""
+    monkeypatch.setattr(config, "REMINDER_MISSED_GRACE_MIN", 0.0)
+    alarm_clock, wall, announcer = _clock(tmp_path)
+    alarm_clock.add_reminder(_local("2026-12-29 07:00"), "stretch")
+    wall.set("2026-12-29 07:00:01")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    assert announcer.said == ["Reminder: stretch."]
