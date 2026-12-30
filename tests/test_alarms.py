@@ -1401,3 +1401,26 @@ async def test_a_retry_neither_wakes_nor_chimes_until_it_can_speak(
     assert nap.napping and nap.wakes == 1  # said lying down: a retry never gets the robot up
     assert len(chimes) == 2 and len(announcer.said) == 2 and "missed" in announcer.said[1]
     assert alarm_clock.entries() == []
+
+
+@pytest.mark.asyncio
+async def test_closing_while_the_robot_gets_up_rings_and_says_nothing(tmp_path: Path) -> None:
+    """The app begins stopping during the wake-up move: no chime and no announcement follow it."""
+    chimes: list[float] = []
+
+    async def chime() -> float:
+        chimes.append(1.2)
+        return 1.2
+
+    nap = MagicMock()
+    nap.napping = True
+    alarm_clock, wall, announcer = _clock(tmp_path, nap=nap)
+    alarm_clock._chime = chime
+    nap.wake.side_effect = lambda: alarm_clock.close() or {"status": "awake"}
+    alarm_clock.add_reminder(_local("2026-12-29 07:00"), "stretch")
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    nap.wake.assert_called_once()
+    assert chimes == [] and announcer.said == []
+    assert _stored(tmp_path)["entries"][0]["firing"]  # kept: said as missed at the next start

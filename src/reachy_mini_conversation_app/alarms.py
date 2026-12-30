@@ -955,10 +955,11 @@ class AlarmClock:
                     elif not entry.cancelled and not self._closed:
                         if not retry:
                             await self._wake()
-                        await self._ring_chime()
-                        said = await self._announce(
-                            self._said(entry, at, late), lambda: not entry.cancelled and not self._closed
-                        )
+                        if not entry.cancelled and not self._closed:  # the app may have begun stopping meanwhile
+                            await self._ring_chime()
+                            said = await self._announce(
+                                self._said(entry, at, late), lambda: not entry.cancelled and not self._closed
+                            )
                 finally:
                     if rings:
                         ended = self._ring_stop
@@ -1020,6 +1021,8 @@ class AlarmClock:
         while still_wanted():
             round_began = time.monotonic()
             await self._ring_chime()
+            if not still_wanted():  # stopped (or the app is stopping) while the chime was queued
+                break
             if announcing is None or announcing.done():
                 text = self._said(entry, at, late=False, again=rounds > 0)
                 announcing = asyncio.get_running_loop().create_task(self._announce(text, still_wanted))
@@ -1049,8 +1052,8 @@ class AlarmClock:
             return False
 
     async def _ring_chime(self) -> None:
-        """Ring the chime on the playback path, if the clock rings it itself (see ``run``)."""
-        if self._chime is None:
+        """Ring the chime on the playback path, if the clock rings it itself (see ``run``); never once closed."""
+        if self._chime is None or self._closed:
             return
         try:
             await self._chime()
@@ -1073,14 +1076,18 @@ class AlarmClock:
         If the announcer gives up because a newer handler took over, that one tries.
         """
         tried: list[Announcer] = []
-        while still_wanted() and (announcer := self._announcer) is not None and announcer not in tried:
+
+        def wanted() -> bool:
+            return not self._closed and still_wanted()
+
+        while wanted() and (announcer := self._announcer) is not None and announcer not in tried:
             tried.append(announcer)
             try:
-                if await announcer(text, still_wanted, chime=self._chime is None):
+                if await announcer(text, wanted, chime=self._chime is None):
                     return True
             except Exception as e:
                 logger.error("Announcing failed: %s", e)
-        if still_wanted():
+        if wanted():
             logger.warning("Could not announce: %s", text)
         return False
 
