@@ -955,3 +955,136 @@ async def test_closing_from_another_thread_stops_a_ring_at_once(tmp_path: Path) 
         assert len(announcer.said) == rounds and alarm_clock.ringing() is None
     finally:
         task.cancel()
+
+
+# --- nothing lost -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_one_off_stays_in_the_file_until_it_has_been_said(tmp_path: Path) -> None:
+    """Gone off but held up by a turn: still in the file, marked firing; removed once said."""
+    alarm_clock, wall, announcer = _clock(tmp_path)
+    busy = threading.Event()
+    busy.set()
+    alarm_clock._busy = busy.is_set
+    alarm_clock.add_reminder(_local("2026-12-29 07:00"), "stretch")
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    stored = _stored(tmp_path)["entries"]
+    assert [(entry["id"], entry["firing"]) for entry in stored] == [("r1", _local("2026-12-29 07:00").isoformat())]
+    assert alarm_clock.describe(alarm_clock.entries()[0])["status"] == "going off now"
+    busy.clear()
+    await _settle(alarm_clock)
+    assert announcer.said == ["Reminder: stretch."]
+    assert alarm_clock.entries() == [] and _stored(tmp_path)["entries"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_not_said_is_said_once_later_as_missed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The backend was down: the reminder is kept, then said once, as missed, on a later check."""
+    monkeypatch.setattr(alarms_module, "RETRY_S", 0.05)
+    alarm_clock, wall, announcer = _clock(tmp_path)
+    announcer.result = False
+    alarm_clock.add_reminder(_local("2026-12-29 07:00"), "stretch")
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    assert [entry.id for entry in alarm_clock.entries()] == ["r1"] and _stored(tmp_path)["entries"][0]["firing"]
+    alarm_clock._fire_due(wall.now)
+    assert alarm_clock._firing == set()  # not before its retry is due
+    announcer.result = True
+    await asyncio.sleep(0.06)
+    wall.set("2026-12-29 07:05")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    assert announcer.said[0] == "Reminder: stretch."
+    assert len(announcer.said) == 2 and "missed" in announcer.said[1] and "stretch" in announcer.said[1]
+    assert alarm_clock.entries() == [] and _stored(tmp_path)["entries"] == []
+    await asyncio.sleep(0.06)
+    alarm_clock._fire_due(wall.now)
+    assert alarm_clock._firing == set()
+
+
+@pytest.mark.asyncio
+async def test_an_alarm_never_announced_is_said_as_missed_and_not_rung_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rang to the end with the backend down: said once later, as missed; it does not ring a second time."""
+    monkeypatch.setattr(alarms_module, "RETRY_S", 0.05)
+    monkeypatch.setattr(config, "ALARM_RING_MAX_S", 0.1)
+    chimes: list[float] = []
+
+    async def chime() -> float:
+        chimes.append(1.2)
+        return 1.2
+
+    alarm_clock, wall, announcer = _clock(tmp_path)
+    alarm_clock._chime = chime
+    announcer.result = False
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "", (7, 0))
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    rung = len(chimes)
+    assert rung >= 1 and [entry.id for entry in alarm_clock.entries()] == ["a1"]
+    announcer.said.clear()
+    announcer.result = True
+    await asyncio.sleep(0.06)
+    wall.set("2026-12-29 07:03")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    assert len(announcer.said) == 1 and "missed" in announcer.said[0] and alarm_clock.ringing() is None
+    assert len(chimes) == rung + 1  # the one chime before it is said: no ring
+    assert alarm_clock.entries() == []
+
+
+@pytest.mark.asyncio
+async def test_a_one_off_firing_when_the_app_stopped_is_said_once_at_the_next_start(tmp_path: Path) -> None:
+    """The app stopped as it went off: at the next start it is said once, as missed; one too old is dropped."""
+    went_off = _local("2026-12-29 07:00").isoformat()
+    path = _file_with(
+        tmp_path,
+        {"id": "a1", "kind": "alarm", "text": "", "due": None, "firing": went_off},
+        {"id": "r2", "kind": "reminder", "text": "old", "due": None, "firing": _local("2026-12-29 05:00").isoformat()},
+    )
+    alarm_clock = AlarmClock(path, now=_Clock("2026-12-29 07:20"))
+    announcer = _Announcer()
+    alarm_clock.set_announcer(announcer)
+    alarm_clock._catch_up()
+    await _settle(alarm_clock)
+    assert len(announcer.said) == 1 and "missed" in announcer.said[0] and "07:00" in announcer.said[0]
+    assert alarm_clock.ringing() is None and alarm_clock.entries() == [] and _stored(tmp_path)["entries"] == []
+
+
+@pytest.mark.asyncio
+async def test_closing_mid_ring_keeps_a_one_off_for_the_next_start(tmp_path: Path) -> None:
+    """The app stops while a one-off rings: it stays in the file, firing, to be said as missed next time."""
+    alarm_clock, wall, announcer = _clock(tmp_path)
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "", (7, 0))
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _until(lambda: alarm_clock.ringing() is not None)
+    alarm_clock.close()
+    await _settle(alarm_clock)
+    assert _stored(tmp_path)["entries"][0]["firing"] == _local("2026-12-29 07:00").isoformat()
+
+
+@pytest.mark.asyncio
+async def test_snoozing_a_one_off_that_was_not_announced_is_not_said_as_missed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Snoozed after its chime alone: the user heard it, so it rings again at the snooze and is not said as missed."""
+    monkeypatch.setattr(alarms_module, "RETRY_S", 0.0)
+    monkeypatch.setattr(config, "ALARM_RING_MAX_S", 0.1)
+    alarm_clock, wall, announcer = _clock(tmp_path)
+    announcer.result = False
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "", (7, 0))
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)
+    snoozed = alarm_clock.snooze(9)
+    assert isinstance(snoozed, Entry) and snoozed.firing is None
+    alarm_clock._fire_due(wall.now)
+    assert alarm_clock._firing == set()

@@ -26,6 +26,11 @@ Missed: an item more than ``REMINDER_MISSED_GRACE_MIN`` late is dropped with a l
 its next ring), whether the app was down or the clock jumped forward. At start, anything missed by less is
 announced once, as late, and a repeating alarm just takes its next ring. A clock set back recomputes the next ring
 of repeating alarms; one-off items keep their instant.
+
+A one-off is kept in the file, marked ``firing``, from when it goes off until it has been said (a reminder) or its
+ring has ended (an alarm), so neither a stop nor a crash meanwhile loses it. One not said by then (the
+conversation's backend was down, or the app stopped first) is announced once more, as missed, within the grace
+period: again every ``RETRY_S`` while the app runs, or at the next start. It never rings again.
 """
 
 from __future__ import annotations
@@ -66,6 +71,8 @@ LATE_AFTER_S = 120.0
 CLOCK_JUMP_S = 30.0
 # "Snooze" just after an alarm stopped ringing on its own still snoozes it.
 SNOOZE_AFTER_RING_S = 300.0
+# A one-off that went off but could not be said is tried again, as missed, this long after.
+RETRY_S = 30.0
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 EVERY_DAY = (0, 1, 2, 3, 4, 5, 6)
@@ -297,6 +304,7 @@ class Entry:
     clock: tuple[int, int] | None = None  # a repeating alarm's wall time
     days: tuple[int, ...] = ()  # the weekdays (0 for Monday) a repeating alarm rings on; () for a one-off
     snoozed_until: datetime | None = None  # UTC: a snoozed alarm rings again then
+    firing: datetime | None = None  # UTC: when a one-off went off, until it has been said (an alarm: rung)
     cancelled: bool = field(default=False, compare=False)  # cancelled while it waited its turn to fire
 
     @property
@@ -319,6 +327,7 @@ class Entry:
             "clock": None if self.clock is None else f"{self.clock[0]:02d}:{self.clock[1]:02d}",
             "days": list(self.days),
             "snoozed_until": _written(self.snoozed_until),
+            "firing": _written(self.firing),
         }
 
     @classmethod
@@ -341,8 +350,9 @@ class Entry:
             clock=clock,
             days=days if clock is not None else (),
             snoozed_until=_instant(raw.get("snoozed_until")),
+            firing=_instant(raw.get("firing")),
         )
-        if entry.next_at() is None and not entry.repeats:
+        if entry.next_at() is None and not entry.repeats and entry.firing is None:
             raise ValueError("never fires")
         return entry
 
@@ -435,6 +445,8 @@ class AlarmClock:
         self._ring_stop: asyncio.Event | None = None
         self._last_rung: tuple[Entry, float] | None = None  # the last alarm that rang, and when it stopped
         self._active = 0  # items firing: waiting their turn, waking the robot, announcing or ringing
+        self._active_ids: set[str] = set()  # their ids
+        self._retry_after: dict[str, float] = {}  # a one-off not said yet is tried again then (time.monotonic())
         self._active_until = float("-inf")
         self._loop: asyncio.AbstractEventLoop | None = None  # the loop ``run`` runs on
         self._closed = False  # the app is stopping: nothing fires, wakes the robot or rings from now on
@@ -505,6 +517,7 @@ class AlarmClock:
         for entry in entries:
             entry.cancelled = True
             self._entries.pop(entry.id, None)
+            self._retry_after.pop(entry.id, None)
             if entry is self._ringing:
                 self._stop_ringing()
             logger.info("%s %s cancelled", entry.kind.capitalize(), entry.id)
@@ -533,6 +546,8 @@ class AlarmClock:
         if entry is None:
             return "no alarm is ringing"
         entry.snoozed_until = self._now() + timedelta(minutes=minutes)
+        entry.firing = None  # heard: not said again as missed
+        self._retry_after.pop(entry.id, None)
         self._entries[entry.id] = entry  # a one-off that rang is kept until its snooze has rung
         self._stop_ringing()
         self._save()
@@ -555,6 +570,8 @@ class AlarmClock:
             described["snoozed_until"] = entry.snoozed_until.astimezone(zone).strftime("%H:%M")
         if entry is self._ringing:
             described["status"] = "ringing now"
+        elif entry.firing is not None and at is None:
+            described["status"] = "going off now"
         return described
 
     def close(self) -> None:
@@ -616,7 +633,11 @@ class AlarmClock:
                 # Its next ring, in the zone in force now: a repeating alarm missed is not rung late.
                 entry.due = next_occurrence(entry.clock, entry.days, zone, now)
                 continue
+            # Went off, but the app stopped before it was said (rung): said once now, as missed, if recent enough.
+            went_off = entry.firing
             at = entry.next_at()
+            if went_off is not None and (at is None or at > now):
+                at = went_off
             if at is None or at > now:
                 continue
             if now - at > grace:
@@ -627,9 +648,11 @@ class AlarmClock:
                     entry.text or "no label",
                     describe_when(at, now, zone),
                 )
-                self._entries.pop(entry.id, None)
+                entry.firing = None
+                self._advance(entry, now)
+                self._drop_if_done(entry)
                 continue
-            self._advance(entry, now)
+            self._go_off(entry, at, now)
             self._start_firing(entry, at, late=True)
         self._save()
 
@@ -643,6 +666,7 @@ class AlarmClock:
         for entry in self.entries():
             at = entry.next_at()
             if at is None or at > now:
+                changed = self._retry(entry, now, grace) or changed
                 continue
             changed = True
             if now - at > grace:
@@ -655,11 +679,34 @@ class AlarmClock:
                     describe_when(at, now, zone),
                 )
                 self._advance(entry, now)
+                self._drop_if_done(entry)
                 continue
-            self._advance(entry, now)
+            self._go_off(entry, at, now)
             self._start_firing(entry, at, late=(now - at).total_seconds() > LATE_AFTER_S)
         if changed:
             self._save()
+
+    def _retry(self, entry: Entry, now: datetime, grace: timedelta) -> bool:
+        """Say a one-off that went off but was not said, as missed, once its retry is due; True if it changed."""
+        went_off = entry.firing
+        if went_off is None or entry.id in self._active_ids:
+            return False
+        if time.monotonic() < self._retry_after.get(entry.id, float("-inf")):
+            return False
+        self._retry_after.pop(entry.id, None)
+        if now - went_off > grace:
+            logger.warning(
+                "%s %s (%s) went off %s and could not be said since; dropping it",
+                entry.kind.capitalize(),
+                entry.id,
+                entry.text or "no label",
+                describe_when(went_off, now, local_zone()),
+            )
+            entry.firing = None
+            self._drop_if_done(entry)
+            return True
+        self._start_firing(entry, went_off, late=True)
+        return False
 
     def _clock_set_back(self, now: datetime, by_s: float) -> None:
         """Reschedule repeating alarms from the new time after the clock went back; one-offs keep their instant."""
@@ -671,7 +718,7 @@ class AlarmClock:
         self._save()
 
     def _advance(self, entry: Entry, now: datetime) -> None:
-        """Move ``entry`` past ``now``: a repeating alarm to its next ring; a one-off is removed once nothing is left."""
+        """Move ``entry`` past ``now``: a repeating alarm to its next ring; a one-off is left with nothing due."""
         if entry.snoozed_until is not None and entry.snoozed_until <= now:
             entry.snoozed_until = None
         if entry.due is not None and entry.due <= now:
@@ -680,18 +727,44 @@ class AlarmClock:
                 if entry.repeats and entry.clock is not None
                 else None
             )
-        if entry.next_at() is None:
+
+    def _go_off(self, entry: Entry, at: datetime, now: datetime) -> None:
+        """Move ``entry``, due ``at``, past ``now`` as it goes off; a one-off is kept, ``firing``, until it is said."""
+        self._advance(entry, now)
+        if entry.next_at() is None and not entry.repeats:
+            entry.firing = at
+
+    def _drop_if_done(self, entry: Entry) -> None:
+        """Remove a one-off with nothing left to do: nothing due, nothing snoozed, nothing left to say."""
+        if entry.next_at() is None and not entry.repeats and entry.firing is None:
             self._entries.pop(entry.id, None)
+            self._retry_after.pop(entry.id, None)
+
+    def _done_firing(self, entry: Entry, said: bool) -> None:
+        """After ``entry`` fired: forget a one-off once said (rung); else try again later, as missed."""
+        if entry.firing is None or entry.cancelled or self._closed:
+            return  # closed: kept as firing, it is said as missed at the next start if still recent
+        if said:
+            entry.firing = None
+            self._drop_if_done(entry)
+        else:
+            logger.warning(
+                "%s %s could not be said; trying again as missed in %.0f s", entry.kind.capitalize(), entry.id, RETRY_S
+            )
+            self._retry_after[entry.id] = time.monotonic() + RETRY_S
+        self._save()
 
     def _start_firing(self, entry: Entry, at: datetime, late: bool) -> None:
         """Fire ``entry`` on its own task, after any firing before it."""
         self._active += 1
+        self._active_ids.add(entry.id)
         task = asyncio.get_running_loop().create_task(self._fire(entry, at, late), name=f"alarm-{entry.id}")
         self._firing.add(task)
         task.add_done_callback(self._firing.discard)
 
     async def _fire(self, entry: Entry, at: datetime, late: bool) -> None:
         """Wait for its turn and a quiet moment, get the robot up, then say it once or ring it."""
+        said = False
         try:
             if self._fire_lock is None:
                 self._fire_lock = asyncio.Lock()
@@ -709,10 +782,10 @@ class AlarmClock:
                     await self._wait_for_quiet()
                     await self._wake()
                     if rings and self._ring_stop is not None:
-                        await self._ring(entry, at, self._ring_stop)
+                        said = await self._ring(entry, at, self._ring_stop)
                     elif not rings and not entry.cancelled and not self._closed:
                         await self._ring_chime()
-                        await self._announce(
+                        said = await self._announce(
                             self._said(entry, at, late), lambda: not entry.cancelled and not self._closed
                         )
                 finally:
@@ -723,7 +796,12 @@ class AlarmClock:
             logger.exception("Firing %s %s failed", entry.kind, entry.id)
         finally:
             self._active -= 1
+            self._active_ids.discard(entry.id)
             self._active_until = time.monotonic()
+            try:
+                self._done_firing(entry, said)
+            except Exception:
+                logger.exception("Could not finish firing %s %s", entry.kind, entry.id)
 
     async def _wait_for_quiet(self) -> None:
         """Wait for the conversation turn under way to end, ``IDLE_WAIT_S`` at most."""
@@ -745,15 +823,23 @@ class AlarmClock:
         if isinstance(result, dict) and "error" in result:
             logger.warning("Could not wake from the nap: %s", result["error"])
 
-    async def _ring(self, entry: Entry, at: datetime, stop: asyncio.Event) -> None:
+    async def _ring(self, entry: Entry, at: datetime, stop: asyncio.Event) -> bool:
         """Ring ``entry``: chime and announce, again every ``RING_INTERVAL_S``, until ``stop``, a cancel or time's up.
 
         The chime rings every round; a new announcement is asked for once the last one is done, so an announcer
-        still waiting for the conversation (its backend down) does not silence the alarm.
+        still waiting for the conversation (its backend down) does not silence the alarm. Returns True if it was
+        heard: stopped or snoozed by the user, or announced at least once.
         """
         ends = time.monotonic() + config.ALARM_RING_MAX_S
         rounds = 0
         announcing: asyncio.Task[bool] | None = None
+        announced = False
+
+        def done_announcing(task: asyncio.Task[bool]) -> None:
+            nonlocal announced
+            self._announcing.discard(task)
+            if not task.cancelled() and task.exception() is None and task.result():
+                announced = True
 
         def still_wanted() -> bool:
             return not stop.is_set() and not entry.cancelled and not self._closed and time.monotonic() < ends
@@ -765,7 +851,7 @@ class AlarmClock:
                 text = self._said(entry, at, late=False, again=rounds > 0)
                 announcing = asyncio.get_running_loop().create_task(self._announce(text, still_wanted))
                 self._announcing.add(announcing)
-                announcing.add_done_callback(self._announcing.discard)
+                announcing.add_done_callback(done_announcing)
             rounds += 1
             # The next round once this one's reply has played and nobody speaks, RING_INTERVAL_S after it began.
             next_round = round_began + RING_INTERVAL_S
@@ -776,6 +862,7 @@ class AlarmClock:
                     pass
         if not stop.is_set() and not entry.cancelled and not self._closed:
             logger.info("Alarm %s rang for %.0f s unanswered; it stops", entry.id, config.ALARM_RING_MAX_S)
+        return announced or (stop.is_set() and not self._closed)
 
     async def _ring_chime(self) -> None:
         """Ring the chime on the playback path, if the clock rings it itself (see ``run``)."""
@@ -818,15 +905,15 @@ class AlarmClock:
         if entry.kind == "reminder":
             if late:
                 return (
-                    f"A reminder due {describe_when(at, self._now(), zone)} came due while you were off: "
+                    f"A reminder due {describe_when(at, self._now(), zone)} came due while you could not speak: "
                     f"{entry.text}. Say it was missed earlier."
                 )
             return f"Reminder: {entry.text}."
         label = f" ({entry.text})" if entry.text else ""
         if late:
             return (
-                f"The {clock} alarm{label} went off while you were off, {describe_when(at, self._now(), zone)}. "
-                "Tell the user it was missed."
+                f"The {clock} alarm{label} went off {describe_when(at, self._now(), zone)}, while you could not "
+                "speak. Tell the user it was missed."
             )
         if again:
             return (
@@ -861,7 +948,7 @@ class AlarmClock:
     def _clock_of(entry: Entry, zone: tzinfo) -> tuple[int, int] | None:
         if entry.clock is not None:
             return entry.clock
-        at = entry.next_at()
+        at = entry.next_at() or entry.firing
         if at is None:
             return None
         local = at.astimezone(zone)
