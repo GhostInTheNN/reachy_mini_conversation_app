@@ -26,6 +26,7 @@ from reachy_mini_conversation_app.alarms import (
     describe_days,
     describe_when,
     next_occurrence,
+    clock_looks_synced,
 )
 from reachy_mini_conversation_app.config import config
 
@@ -44,6 +45,7 @@ def _new_york(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TZ", "America/New_York")
     monkeypatch.setattr(alarms_module, "POLL_S", 0.005)
     monkeypatch.setattr(alarms_module, "RING_INTERVAL_S", 0.05)
+    monkeypatch.setattr(alarms_module, "clock_looks_synced", lambda now, kept: True)  # set by network time
     monkeypatch.setattr(config, "ALARM_RING_MAX_S", 60.0)
     monkeypatch.setattr(config, "ALARM_SNOOZE_MIN", 9.0)
     monkeypatch.setattr(config, "REMINDER_MISSED_GRACE_MIN", 60.0)
@@ -1243,3 +1245,100 @@ async def test_a_nap_while_an_alarm_waits_for_quiet_keeps_the_robot_down(tmp_pat
     busy.clear()
     await _settle(alarm_clock)
     assert announcer.said == [] and nap.napping and nap.wakes == 0
+
+
+# --- a clock not set yet ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_caught_up_until_the_clock_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Started on a stale clock: nothing fires and nothing is dropped as missed until network time sets it."""
+    monkeypatch.setattr(alarms_module, "SYNC_CHECK_S", 0.01)
+    synced = threading.Event()
+    monkeypatch.setattr(alarms_module, "clock_looks_synced", lambda now, kept: synced.is_set())
+    path = _file_with(
+        tmp_path, {"id": "r1", "kind": "reminder", "text": "call mum", "due": _local("2026-12-29 07:30").isoformat()}
+    )
+    wall = _Clock("2024-01-01 00:00")  # stale: before the reminder, so it would not even look missed
+    alarm_clock = AlarmClock(path, now=wall)
+    announcer = _Announcer()
+    alarm_clock.set_announcer(announcer)
+    with caplog.at_level(logging.INFO):
+        task = asyncio.create_task(alarm_clock.run(lambda: False))
+        try:
+            await _until(lambda: alarm_clock.clock_not_set() is not None)
+            assert "not set yet" in caplog.text
+            await asyncio.sleep(0.05)
+            assert announcer.said == [] and [entry.id for entry in alarm_clock.entries()] == ["r1"]
+            wall.set("2026-12-29 08:00")
+            synced.set()
+            await _until(lambda: len(announcer.said) == 1)
+            assert "missed" in announcer.said[0] and alarm_clock.clock_not_set() is None
+            assert "The clock is set now" in caplog.text
+        finally:
+            task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_clock_never_set_is_gone_by_after_a_while(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No network time at all: past SYNC_WAIT_MAX_S, the alarms go by the clock as it is, with a warning."""
+    monkeypatch.setattr(alarms_module, "SYNC_CHECK_S", 0.01)
+    monkeypatch.setattr(alarms_module, "SYNC_WAIT_MAX_S", 0.05)
+    monkeypatch.setattr(alarms_module, "clock_looks_synced", lambda now, kept: False)
+    alarm_clock, _wall, _announcer = _clock(tmp_path)
+    task = asyncio.create_task(alarm_clock.run(lambda: False))
+    try:
+        await _until(lambda: "still not set" in caplog.text)
+        assert alarm_clock.clock_not_set() is None
+    finally:
+        task.cancel()
+
+
+def test_the_clock_is_set_by_network_time_or_else_plausible(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The timesync flag file, then timedatectl, then (neither to ask) a year and the alarms file's age."""
+    check = clock_looks_synced  # imported before the fixture replaced the module's
+    now = _local("2026-12-29 08:00")
+    flag = tmp_path / "synchronized"
+    monkeypatch.setattr(alarms_module, "SYNCED_FLAG", flag)
+    answers: list[bool | None] = []
+    monkeypatch.setattr(alarms_module, "_ntp_synchronized", lambda: answers[0])
+    flag.touch()
+    answers.append(False)
+    assert check(now, None)
+    flag.unlink()
+    assert not check(now, None)
+    answers[0] = True
+    assert check(now, None)
+    answers[0] = None
+    assert check(now, None)
+    assert not check(_local("2000-01-01 00:00"), None)
+    kept = tmp_path / "alarms.json"
+    kept.write_text("{}", encoding="utf-8")
+    written = kept.stat().st_mtime
+    assert check(datetime.fromtimestamp(written + 60, UTC), kept)
+    assert not check(datetime.fromtimestamp(written - 3600, UTC), kept)  # older than its own file: stale
+
+
+@pytest.mark.parametrize(
+    ("which", "code", "out", "expected"),
+    [
+        (None, 0, "", None),
+        ("/usr/bin/timedatectl", 0, "yes\n", True),
+        ("/usr/bin/timedatectl", 0, "no\n", False),
+        ("/usr/bin/timedatectl", 1, "", None),
+        ("/usr/bin/timedatectl", 0, "maybe\n", None),
+    ],
+)
+def test_timedatectl_is_read(
+    monkeypatch: pytest.MonkeyPatch, which: str | None, code: int, out: str, expected: bool | None
+) -> None:
+    """Its NTPSynchronized answer: yes, no, or nothing to go by."""
+    monkeypatch.setattr(alarms_module.shutil, "which", lambda name: which)
+    monkeypatch.setattr(
+        alarms_module.subprocess, "run", MagicMock(return_value=MagicMock(returncode=code, stdout=out))
+    )
+    assert alarms_module._ntp_synchronized() is expected

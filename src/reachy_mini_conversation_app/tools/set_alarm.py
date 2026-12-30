@@ -60,6 +60,9 @@ class SetAlarm(Tool):
         )
         if deps.alarms is None:
             return {"error": "alarms are turned off in this runtime"}
+        not_set = deps.alarms.clock_not_set()
+        if not_set is not None:
+            return {"error": not_set}
         now = deps.alarms.now()
         try:
             days = parse_repeat(kwargs.get("repeat"))

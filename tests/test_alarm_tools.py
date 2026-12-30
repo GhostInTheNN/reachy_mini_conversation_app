@@ -39,6 +39,7 @@ def _new_york(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TZ", "America/New_York")
     monkeypatch.setattr(alarms_module, "POLL_S", 0.005)
     monkeypatch.setattr(alarms_module, "RING_INTERVAL_S", 0.05)
+    monkeypatch.setattr(alarms_module, "clock_looks_synced", lambda now, kept: True)  # set by network time
     monkeypatch.setattr(config, "ALARM_RING_MAX_S", 60.0)
     monkeypatch.setattr(config, "ALARM_SNOOZE_MIN", 9.0)
 
@@ -387,3 +388,20 @@ def test_an_alarm_going_off_counts_as_interaction_for_the_idle_routine(tmp_path:
     assert stream.last_interaction_at() == 100.0
     alarms.last_active_at.return_value = 250.0
     assert stream.last_interaction_at() == 250.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "kwargs"),
+    [
+        (SetAlarm, {"time": "07:00"}),
+        (SetReminder, {"text": "x", "in_minutes": 5}),
+        (SetReminder, {"text": "x", "time": "18:00", "day": "today"}),
+    ],
+)
+async def test_nothing_is_set_before_the_clock_is(tmp_path: Path, tool: Any, kwargs: dict[str, Any]) -> None:
+    """Just after a start, before network time sets the clock: refused with the reason, nothing set."""
+    deps, alarms = _deps(tmp_path)
+    alarms._clock_ok = False
+    result = await tool()(deps, **kwargs)
+    assert "clock is not set yet" in result["error"] and alarms.entries() == []

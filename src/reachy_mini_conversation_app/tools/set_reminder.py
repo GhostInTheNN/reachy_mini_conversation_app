@@ -70,6 +70,9 @@ class SetReminder(Tool):
             delayed = True
         if delayed and time_text:
             return {"error": "give either a time or a delay, not both"}
+        not_set = deps.alarms.clock_not_set()
+        if not_set is not None:
+            return {"error": not_set}
         now = deps.alarms.now()
         if delayed:
             if delay_s < 1.0:

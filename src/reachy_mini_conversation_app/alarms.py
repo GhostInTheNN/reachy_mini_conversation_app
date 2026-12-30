@@ -28,6 +28,10 @@ its next ring), whether the app was down or the clock jumped forward. At start, 
 announced once, as late, and a repeating alarm just takes its next ring. A clock set back recomputes the next ring
 of repeating alarms; one-off items keep their instant.
 
+No real-time clock: a robot without one starts with a stale clock until network time sets it. Until the clock looks
+right (``clock_looks_synced``), nothing fires and nothing missed is handled, for ``SYNC_WAIT_MAX_S`` at most, and
+the tools refuse to set anything, since every time they are given is read from the clock.
+
 A one-off is kept in the file, marked ``firing``, from when it goes off until it has been said (a reminder) or its
 ring has ended (an alarm), so neither a stop nor a crash meanwhile loses it. One not said by then (the
 conversation's backend was down, or the app stopped first) is announced once more, as missed, within the grace
@@ -39,9 +43,11 @@ import os
 import re
 import json
 import time
+import shutil
 import asyncio
 import logging
 import threading
+import subprocess
 from typing import Any, Callable, Iterable, Awaitable
 from pathlib import Path
 from datetime import UTC, date, tzinfo, datetime, timedelta
@@ -75,6 +81,13 @@ CLOCK_JUMP_S = 30.0
 SNOOZE_AFTER_RING_S = 300.0
 # A one-off that went off but could not be said is tried again, as missed, this long after.
 RETRY_S = 30.0
+# Network time: systemd-timesyncd leaves this file once it has set the clock.
+SYNCED_FLAG = Path("/run/systemd/timesync/synchronized")
+# Without network time to ask, a clock before this year is stale (the robot has no real-time clock).
+MIN_PLAUSIBLE_YEAR = 2026
+# Until the clock looks right, it is checked this often, and waited for this long at most: then it is gone by.
+SYNC_CHECK_S = 5.0
+SYNC_WAIT_MAX_S = 300.0
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 EVERY_DAY = (0, 1, 2, 3, 4, 5, 6)
@@ -92,6 +105,41 @@ def local_zone() -> tzinfo:
     """Return the robot's local time zone now (``TZ`` from the instance ``.env`` included); UTC if none is known."""
     zone, _name = local_timezone()
     return zone if zone is not None else UTC
+
+
+def _ntp_synchronized() -> bool | None:
+    """Return whether network time has set the clock (``timedatectl``); None if that cannot be told."""
+    command = shutil.which("timedatectl")
+    if command is None:
+        return None
+    try:
+        result = subprocess.run(
+            [command, "show", "-p", "NTPSynchronized", "--value"], capture_output=True, text=True, timeout=2.0
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    answer = result.stdout.strip().lower() if result.returncode == 0 else ""
+    return {"yes": True, "no": False}.get(answer)
+
+
+def clock_looks_synced(now: datetime, kept: Path | None) -> bool:
+    """Return True if the clock looks right: set by network time; else (none to ask) plausible.
+
+    Plausible: not before ``MIN_PLAUSIBLE_YEAR``, nor before the alarms file ``kept`` was last written. Blocks for
+    up to a couple of seconds (it asks ``timedatectl``): keep it off the event loop.
+    """
+    if SYNCED_FLAG.exists():
+        return True
+    synced = _ntp_synchronized()
+    if synced is not None:
+        return synced
+    if now.year < MIN_PLAUSIBLE_YEAR:
+        return False
+    try:
+        written = None if kept is None else datetime.fromtimestamp(kept.stat().st_mtime, UTC)
+    except OSError:
+        written = None
+    return written is None or now >= written
 
 
 # --- parsing the tools' arguments -----------------------------------------------------------------------------------
@@ -489,6 +537,7 @@ class AlarmClock:
         self._unsaved: tuple[int, dict[str, Any]] | None = None
         self._writer: asyncio.Task[None] | None = None
         self._closed = False  # the app is stopping: nothing fires, wakes the robot or rings from now on
+        self._clock_ok = True  # False while ``run`` waits for the clock to be set (no real-time clock)
         if nap is not None and callable(getattr(nap, "on_nap", None)):
             nap.on_nap(self._napping)  # a nap stops a ringing alarm, as stop_alarm does
         if path is None:
@@ -563,6 +612,15 @@ class AlarmClock:
                 self._stop_ringing()
             logger.info("%s %s cancelled", entry.kind.capitalize(), entry.id)
         self._save()
+
+    def clock_not_set(self) -> str | None:
+        """Say why nothing can be set now (the clock is not set yet after a start), or None if it can."""
+        if self._clock_ok:
+            return None
+        return (
+            "the robot's clock is not set yet: it sets itself from the network shortly after starting. Nothing "
+            "was set; try again in a minute"
+        )
 
     def ringing(self) -> Entry | None:
         """Return the alarm ringing now, if any."""
@@ -659,6 +717,7 @@ class AlarmClock:
         if chime is not None:
             self._chime = chime
         self._loop = asyncio.get_running_loop()
+        await self._wait_for_the_clock()
         if self._closed:
             return
         try:
@@ -677,6 +736,33 @@ class AlarmClock:
                 self._fire_due(now)
             except Exception:
                 logger.exception("Alarm check failed")
+
+    async def _wait_for_the_clock(self) -> None:
+        """Wait for the clock to look right (``clock_looks_synced``), ``SYNC_WAIT_MAX_S`` at most."""
+        started = time.monotonic()
+        while not self._closed:
+            try:
+                synced = await asyncio.to_thread(clock_looks_synced, self._now(), self._store.path)
+            except Exception as e:
+                logger.warning("Could not tell whether the clock is set (%s); going by it", e)
+                synced = True
+            if synced:
+                if not self._clock_ok:
+                    logger.info("The clock is set now: alarms and reminders go by it")
+                break
+            if self._clock_ok:
+                logger.warning(
+                    "The clock is not set yet (no network time): holding alarms and reminders until it is, %s at most",
+                    describe_duration(SYNC_WAIT_MAX_S),
+                )
+                self._clock_ok = False
+            if time.monotonic() - started >= SYNC_WAIT_MAX_S:
+                logger.warning(
+                    "The clock is still not set after %s; going by it as it is", describe_duration(SYNC_WAIT_MAX_S)
+                )
+                break
+            await _sleep(SYNC_CHECK_S)
+        self._clock_ok = True
 
     def _catch_up(self) -> None:
         """At start: say once what was missed by less than the grace period, late; drop what is older."""
