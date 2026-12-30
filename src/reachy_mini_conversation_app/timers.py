@@ -6,14 +6,14 @@ the announcer the active conversation handler registered, which starts a reply o
 is talking and whether or not the microphone is muted.
 
 A timer that has ended stays listed, ringing, until it has been announced, and can still be cancelled then: the
-announcer asks whether it is still wanted just before it speaks.
+announcer asks whether it is still wanted just before it speaks. The announcer rings the chime before it speaks.
 """
 
 from __future__ import annotations
 import time
 import asyncio
 import logging
-from typing import Callable, Awaitable
+from typing import Callable, Protocol, Awaitable
 from dataclasses import field, dataclass
 
 
@@ -22,8 +22,18 @@ logger = logging.getLogger(__name__)
 MAX_TIMERS = 10
 MAX_SECONDS = 24 * 3600
 
-# announcer(text, still_wanted) -> whether it spoke; it checks still_wanted() just before it speaks.
-Announcer = Callable[[str, Callable[[], bool]], Awaitable[bool]]
+
+class Announcer(Protocol):
+    """Tells the user about a background event out loud (the conversation handler's ``announce``)."""
+
+    def __call__(self, text: str, still_wanted: Callable[[], bool], *, chime: bool = False) -> Awaitable[bool]:
+        """Say ``text`` unless ``still_wanted()`` is False just before; with ``chime``, ring the chime first.
+
+        Returns whether it spoke.
+        """
+        ...
+
+
 _sleep = asyncio.sleep  # tests make time pass faster
 
 
@@ -141,7 +151,7 @@ class TimerBoard:
                 # A handler replaced while it waited for a session gives up: the one that took over tries next.
                 tried.append(announcer)
                 try:
-                    if await announcer(text, lambda: not timer.cancelled):
+                    if await announcer(text, lambda: not timer.cancelled, chime=True):
                         return
                 except Exception as e:
                     logger.error("Announcing timer %s failed: %s", timer.id, e)

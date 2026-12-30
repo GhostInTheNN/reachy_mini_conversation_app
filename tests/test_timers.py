@@ -32,9 +32,10 @@ def _deps(board: TimerBoard | None) -> ToolDependencies:
 def _announcer(board: TimerBoard) -> list[str]:
     said: list[str] = []
 
-    async def announce(text: str, still_wanted: Any) -> bool:
+    async def announce(text: str, still_wanted: Any, *, chime: bool = False) -> bool:
         if not still_wanted():
             return False
+        assert chime  # a timer that ends rings the chime before it is announced
         said.append(text)
         return True
 
@@ -220,6 +221,39 @@ async def test_an_announcement_adds_a_background_event_and_asks_for_a_reply() ->
 
 
 @pytest.mark.asyncio
+async def test_an_announcement_with_the_chime_rings_it_first() -> None:
+    """With chime, the chime is queued on the playback path just before the event goes in; without, it is not."""
+    handler = _handler()
+    order: list[str] = []
+    sounds = MagicMock()
+    sounds.queue_chime = AsyncMock(side_effect=lambda: order.append("chime") or 1.2)
+    handler.deps.sounds = sounds
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock(side_effect=lambda **_kw: order.append("event"))
+    handler._safe_response_create = AsyncMock()  # type: ignore[method-assign]
+
+    assert await handler.announce("done", chime=True)
+    assert order == ["chime", "event"]
+    assert await handler.announce("done again")
+    assert order == ["chime", "event", "event"]
+    sounds.queue_chime.side_effect = RuntimeError("no speaker")
+    assert await handler.announce("still said", chime=True)  # a chime that fails does not stop the announcement
+    assert order[-1] == "event"
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_event_rings_no_chime() -> None:
+    """The event is no longer wanted when its turn comes: neither the chime nor the announcement plays."""
+    handler = _handler()
+    handler.deps.sounds = MagicMock(queue_chime=AsyncMock(return_value=1.2))
+    handler.connection = MagicMock()
+    handler.connection.conversation.item.create = AsyncMock()
+    assert not await handler.announce("done", lambda: False, chime=True)
+    handler.deps.sounds.queue_chime.assert_not_awaited()
+    handler.connection.conversation.item.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_an_announcement_waits_for_the_reply_in_progress_and_for_the_user(monkeypatch: Any) -> None:
     """It does not cut in: it waits until the reply in progress is done and the user stops speaking."""
     monkeypatch.setattr(hf_mod, "_ANNOUNCE_POLL_S", 0.01)
@@ -318,7 +352,7 @@ async def test_an_announced_timer_leaves_the_list() -> None:
     board = TimerBoard()
     seen: list[list[str]] = []
 
-    async def announce(_text: str, still_wanted: Any) -> bool:
+    async def announce(_text: str, still_wanted: Any, *, chime: bool = False) -> bool:
         seen.append([str(timer.describe().get("status", "")) for timer in board.timers()])
         return bool(still_wanted())
 

@@ -1273,14 +1273,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._mark_activity("say")
         await self._safe_response_create()
 
-    async def announce(self, text: str, still_wanted: Callable[[], bool] = lambda: True) -> bool:
+    async def announce(
+        self, text: str, still_wanted: Callable[[], bool] = lambda: True, *, chime: bool = False
+    ) -> bool:
         """Have the robot tell the user about a background event (a timer ending) on its own, out loud.
 
         Waits for a session (and the end of an NFC personality switch), for the user to stop speaking and for the
-        reply in progress, then adds the event to the conversation and asks for a reply. Speaker output is not
-        gated by the microphone, so this plays with the microphone muted. Returns False if no session came up in
-        time, or a newer handler took over announcing, which the board then hands the event to, or the event is
-        no longer ``still_wanted()`` (a timer cancelled while it rang), checked last just before it is added.
+        reply in progress, then adds the event to the conversation and asks for a reply; with ``chime``, the chime
+        rings first, and the reply plays after it. Speaker output is not gated by the microphone, so this plays
+        with the microphone muted. Returns False if no session came up in time, or a newer handler took over
+        announcing, which the board then hands the event to, or the event is no longer ``still_wanted()`` (a timer
+        cancelled while it rang), checked last just before it is added.
         """
         if self._finishing_speech:
             return False  # the goodbye is playing and the app stops next: nothing more is said
@@ -1301,6 +1304,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             or not still_wanted()
         ):
             return False
+        if chime:
+            await self._ring_chime()
         await self.connection.conversation.item.create(
             item={
                 "type": "message",
@@ -1313,6 +1318,16 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._mark_activity("background_event")
         await self._safe_response_create()
         return True
+
+    async def _ring_chime(self) -> None:
+        """Ring the chime of a timer through the stream's playback path, ahead of the announcement."""
+        sounds = self.deps.sounds
+        if sounds is None:
+            return
+        try:
+            await sounds.queue_chime()
+        except Exception as e:
+            logger.warning("Could not ring the chime: %s", e)
 
     def _announcer_replaced(self) -> bool:
         """Return True once a newer handler announces the timers (this one was replaced)."""
