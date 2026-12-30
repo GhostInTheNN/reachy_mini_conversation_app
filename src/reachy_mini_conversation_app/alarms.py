@@ -436,6 +436,8 @@ class AlarmClock:
         self._last_rung: tuple[Entry, float] | None = None  # the last alarm that rang, and when it stopped
         self._active = 0  # items firing: waiting their turn, waking the robot, announcing or ringing
         self._active_until = float("-inf")
+        self._loop: asyncio.AbstractEventLoop | None = None  # the loop ``run`` runs on
+        self._closed = False  # the app is stopping: nothing fires, wakes the robot or rings from now on
         if path is None:
             logger.warning("No instance directory: alarms and reminders are kept in memory only")
         elif entries:
@@ -555,6 +557,18 @@ class AlarmClock:
             described["status"] = "ringing now"
         return described
 
+    def close(self) -> None:
+        """Stop for good, the app is stopping: nothing fires, wakes the robot or rings from now on; any thread.
+
+        A ring under way stops at once, and an item waiting its turn or for quiet gives up. Call it first when the
+        app stops, before the robot is parked or put to sleep, so an alarm due meanwhile cannot get it up again.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        logger.info("Alarm clock closed: no alarm or reminder goes off until the app starts again")
+        self._on_loop(self._stop_ringing)
+
     # --- the scheduler ---
 
     async def run(
@@ -570,6 +584,9 @@ class AlarmClock:
             self._busy = busy
         if chime is not None:
             self._chime = chime
+        self._loop = asyncio.get_running_loop()
+        if self._closed:
+            return
         try:
             self._catch_up()
         except Exception:
@@ -618,6 +635,8 @@ class AlarmClock:
 
     def _fire_due(self, now: datetime) -> None:
         """Fire what is due by ``now``; drop (or move on) what is later than the grace period."""
+        if self._closed:
+            return
         # Never less than a moment's hold-up: a grace of 0 turns off announcing what was missed while down only.
         grace = max(timedelta(minutes=config.REMINDER_MISSED_GRACE_MIN), timedelta(seconds=LATE_AFTER_S))
         changed = False
@@ -677,7 +696,7 @@ class AlarmClock:
             if self._fire_lock is None:
                 self._fire_lock = asyncio.Lock()
             async with self._fire_lock:
-                if entry.cancelled:
+                if entry.cancelled or self._closed:
                     return
                 logger.info(
                     "%s %s due%s: %s", entry.kind.capitalize(), entry.id, " (late)" if late else "", entry.text
@@ -691,9 +710,11 @@ class AlarmClock:
                     await self._wake()
                     if rings and self._ring_stop is not None:
                         await self._ring(entry, at, self._ring_stop)
-                    elif not rings and not entry.cancelled:
+                    elif not rings and not entry.cancelled and not self._closed:
                         await self._ring_chime()
-                        await self._announce(self._said(entry, at, late), lambda: not entry.cancelled)
+                        await self._announce(
+                            self._said(entry, at, late), lambda: not entry.cancelled and not self._closed
+                        )
                 finally:
                     if rings:
                         self._ringing, self._ring_stop = None, None
@@ -707,13 +728,13 @@ class AlarmClock:
     async def _wait_for_quiet(self) -> None:
         """Wait for the conversation turn under way to end, ``IDLE_WAIT_S`` at most."""
         deadline = time.monotonic() + IDLE_WAIT_S
-        while self._busy() and time.monotonic() < deadline:
+        while self._busy() and time.monotonic() < deadline and not self._closed:
             await _sleep(POLL_S)
 
     async def _wake(self) -> None:
         """Get a napping robot up, through the nap's own safe wake (the motors, then the wake-up move)."""
         nap = self._nap
-        if nap is None or not nap.napping:
+        if nap is None or not nap.napping or self._closed:
             return
         logger.info("Waking from a nap for an alarm or reminder")
         try:
@@ -735,7 +756,7 @@ class AlarmClock:
         announcing: asyncio.Task[bool] | None = None
 
         def still_wanted() -> bool:
-            return not stop.is_set() and not entry.cancelled and time.monotonic() < ends
+            return not stop.is_set() and not entry.cancelled and not self._closed and time.monotonic() < ends
 
         while still_wanted():
             round_began = time.monotonic()
@@ -748,12 +769,12 @@ class AlarmClock:
             rounds += 1
             # The next round once this one's reply has played and nobody speaks, RING_INTERVAL_S after it began.
             next_round = round_began + RING_INTERVAL_S
-            while not stop.is_set() and time.monotonic() < ends and (time.monotonic() < next_round or self._busy()):
+            while still_wanted() and (time.monotonic() < next_round or self._busy()):
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=POLL_S)
                 except asyncio.TimeoutError:
                     pass
-        if not stop.is_set() and not entry.cancelled:
+        if not stop.is_set() and not entry.cancelled and not self._closed:
             logger.info("Alarm %s rang for %.0f s unanswered; it stops", entry.id, config.ALARM_RING_MAX_S)
 
     async def _ring_chime(self) -> None:
@@ -845,6 +866,21 @@ class AlarmClock:
             return None
         local = at.astimezone(zone)
         return local.hour, local.minute
+
+    def _on_loop(self, call: Callable[[], None]) -> None:
+        """Run ``call`` on the scheduler's loop: now if on it (or it has none), else as soon as the loop can."""
+        loop = self._loop
+        try:
+            here = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
+        if loop is None or loop is here or loop.is_closed():
+            call()
+            return
+        try:
+            loop.call_soon_threadsafe(call)
+        except RuntimeError:  # the loop closed meanwhile
+            call()
 
     def _save(self) -> None:
         self._store.save(self.entries(), self._next_id)

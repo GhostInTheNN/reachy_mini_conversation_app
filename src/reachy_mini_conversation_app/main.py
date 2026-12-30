@@ -296,6 +296,10 @@ def run(
                 return {"status": "already_requested"}
             go_to_sleep_requested.set()
 
+            # First of all: an alarm going off from here on would get the robot up again as it goes to sleep.
+            if alarm_clock is not None:
+                alarm_clock.close()
+
             # The model usually says goodbye in the same response that calls the tool.
             stream_manager.finish_speaking()
 
@@ -427,6 +431,10 @@ def run(
     finally:
         if own_ui_server is not None:
             own_ui_server.should_exit = True
+
+        # First, so no alarm due meanwhile wakes or moves the robot while it is parked.
+        if alarm_clock is not None:
+            alarm_clock.close()
 
         # Stop the motion writes without changing the robot's posture. If
         # the shutdown came from the voice go_to_sleep tool the robot is

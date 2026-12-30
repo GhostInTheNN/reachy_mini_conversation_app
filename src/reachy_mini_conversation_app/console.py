@@ -1302,6 +1302,14 @@ class LocalStream:
         """
         logger.info("Stopping LocalStream...")
 
+        # Before anything else: an alarm going off while the app stops must not wake or move the robot.
+        alarms = self._tool_deps.alarms if self._tool_deps is not None else None
+        if alarms is not None:
+            try:
+                alarms.close()
+            except Exception as e:
+                logger.warning("Could not close the alarm clock: %s", e)
+
         # Stop media pipelines FIRST before cancelling async tasks
         # This ensures clean shutdown before PortAudio cleanup
         try:

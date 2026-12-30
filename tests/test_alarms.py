@@ -900,3 +900,58 @@ async def test_a_grace_of_zero_still_fires_on_time(tmp_path: Path, monkeypatch: 
     alarm_clock._fire_due(wall.now)
     await _settle(alarm_clock)
     assert announcer.said == ["Reminder: stretch."]
+
+
+# --- the app stopping ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_alarm_due_during_shutdown_neither_wakes_nor_moves_the_robot(tmp_path: Path) -> None:
+    """Closed as the app stops: an alarm due afterwards does not fire, so the napping robot stays down."""
+    nap = MagicMock()
+    nap.napping = True
+    alarm_clock, wall, announcer = _clock(tmp_path, nap=nap)
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "", (7, 0))
+    alarm_clock.close()
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await asyncio.sleep(0.02)
+    assert announcer.said == [] and alarm_clock.ringing() is None
+    nap.wake.assert_not_called()
+    nap.nap.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_closing_while_an_alarm_waits_for_quiet_keeps_the_robot_down(tmp_path: Path) -> None:
+    """Due during a turn, then the app stops: it gives up without waking the robot."""
+    nap = MagicMock()
+    nap.napping = True
+    alarm_clock, wall, announcer = _clock(tmp_path, nap=nap)
+    alarm_clock._busy = lambda: True
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "", (7, 0))
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await asyncio.sleep(0.02)
+    alarm_clock.close()
+    await _settle(alarm_clock)
+    assert announcer.said == [] and alarm_clock.ringing() is None
+    nap.wake.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_closing_from_another_thread_stops_a_ring_at_once(tmp_path: Path) -> None:
+    """The app's stop paths run on other threads: the ring under way ends, with no more rounds."""
+    alarm_clock, wall, announcer = _clock(tmp_path)
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "", (7, 0))
+    task = asyncio.create_task(alarm_clock.run(lambda: False))
+    try:
+        wall.set("2026-12-29 07:00")
+        alarm_clock._fire_due(wall.now)
+        await _until(lambda: len(announcer.said) >= 1)
+        await asyncio.to_thread(alarm_clock.close)
+        await asyncio.wait_for(_settle(alarm_clock), 1.0)
+        rounds = len(announcer.said)
+        await asyncio.sleep(0.15)
+        assert len(announcer.said) == rounds and alarm_clock.ringing() is None
+    finally:
+        task.cancel()
