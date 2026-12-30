@@ -542,6 +542,9 @@ class AlarmClock:
         # Saving: each change takes a numbered snapshot, written in order off the event loop by one writer task.
         self._snapshots = 0
         self._unsaved: tuple[int, dict[str, Any]] | None = None
+        # Guards handing ``_unsaved`` over: the loop's writer and close() (any thread) must not both take it. Not the
+        # store's lock, which is held through a write: the loop would wait on the disk for it.
+        self._unsaved_lock = threading.Lock()
         self._writer: asyncio.Task[None] | None = None
         self._closed = False  # the app is stopping: nothing fires, wakes the robot or rings from now on
         self._clock_ok = True  # False while ``run`` waits for the clock to be set (no real-time clock)
@@ -1165,7 +1168,9 @@ class AlarmClock:
     def _save(self) -> None:
         """Save the entries as they are now: off the event loop when on it (the write waits on the disk), else now."""
         self._snapshots += 1
-        self._unsaved = (self._snapshots, self._store.snapshot(self.entries(), self._next_id))
+        snapshot = (self._snapshots, self._store.snapshot(self.entries(), self._next_id))
+        with self._unsaved_lock:
+            self._unsaved = snapshot
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -1176,12 +1181,17 @@ class AlarmClock:
 
     async def _write_out(self) -> None:
         """Write the latest snapshot until none is left: one write at a time, so they land in order."""
-        while (snapshot := self._unsaved) is not None:
-            self._unsaved = None
+        while (snapshot := self._take_unsaved()) is not None:
             await asyncio.to_thread(self._store.write, *snapshot)
+
+    def _take_unsaved(self) -> tuple[int, dict[str, Any]] | None:
+        """Take the snapshot not written yet, if any, so only one writer writes it; from any thread."""
+        with self._unsaved_lock:
+            snapshot, self._unsaved = self._unsaved, None
+        return snapshot
 
     def _flush(self) -> None:
         """Write the snapshot not written yet, if any, here and now; from any thread."""
-        snapshot, self._unsaved = self._unsaved, None
+        snapshot = self._take_unsaved()
         if snapshot is not None:
             self._store.write(*snapshot)

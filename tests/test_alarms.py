@@ -438,6 +438,26 @@ def test_a_late_snapshot_never_undoes_a_newer_one(tmp_path: Path) -> None:
     assert _stored(tmp_path)["next_id"] == 3
 
 
+def test_a_snapshot_is_handed_to_one_writer_only(tmp_path: Path) -> None:
+    """The loop's writer and close() on another thread race for the pending snapshot: exactly one gets it."""
+    alarm_clock, _wall, _announcer = _clock(tmp_path)
+    for _round in range(200):
+        alarm_clock._unsaved = (1, {"entries": []})
+        taken: list[Any] = []
+        start = threading.Barrier(4)
+
+        def take() -> None:
+            start.wait()
+            taken.append(alarm_clock._take_unsaved())
+
+        threads = [threading.Thread(target=take) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert sum(snapshot is not None for snapshot in taken) == 1
+
+
 @pytest.mark.asyncio
 async def test_closing_writes_what_is_not_on_disk_yet(tmp_path: Path) -> None:
     """The app stops right after a change, before the writer ran: close() writes it."""
