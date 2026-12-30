@@ -17,7 +17,7 @@ class SnoozeAlarm(Tool):
 
     name = "snooze_alarm"
     description = (
-        "Snooze the alarm that is ringing (or just stopped ringing): it goes quiet and rings again after some "
+        "Snooze the alarm that is ringing (or just rang out unanswered): it goes quiet and rings again after some "
         "minutes. Use it when the user says 'snooze' or 'five more minutes' while an alarm rings. Leave minutes out "
         f"for the usual snooze (up to {MAX_SNOOZE_MINUTES:.0f})."
     )

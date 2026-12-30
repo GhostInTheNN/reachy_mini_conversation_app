@@ -551,6 +551,26 @@ async def test_snooze_just_after_it_stopped_on_its_own(tmp_path: Path, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_no_snooze_after_the_alarm_was_stopped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stopped on purpose, then "snooze": nothing to snooze, even after an earlier alarm that rang out on its own."""
+    monkeypatch.setattr(config, "ALARM_RING_MAX_S", 0.1)
+    alarm_clock, wall, _announcer = _clock(tmp_path)
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "first", (7, 0))
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _settle(alarm_clock)  # rang out: snoozable for a while
+    monkeypatch.setattr(config, "ALARM_RING_MAX_S", 60.0)
+    alarm_clock.add_alarm(_local("2026-12-29 07:01"), "second", (7, 1))
+    wall.set("2026-12-29 07:01")
+    alarm_clock._fire_due(wall.now)
+    await _until(lambda: alarm_clock.ringing() is not None)
+    assert alarm_clock.stop() is not None
+    await _settle(alarm_clock)
+    assert alarm_clock.snooze(5) == "no alarm is ringing"
+    assert alarm_clock.entries() == []
+
+
+@pytest.mark.asyncio
 async def test_a_napping_robot_gets_up_first(tmp_path: Path) -> None:
     """Napping when an alarm goes off: the nap's own wake runs (off the loop) before the chime and announcement."""
     events: list[Any] = []

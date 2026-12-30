@@ -463,7 +463,7 @@ class AlarmClock:
         self._firing: set[asyncio.Task[None]] = set()
         self._ringing: Entry | None = None
         self._ring_stop: asyncio.Event | None = None
-        self._last_rung: tuple[Entry, float] | None = None  # the last alarm that rang, and when it stopped
+        self._last_rung: tuple[Entry, float] | None = None  # the last alarm that rang out on its own, and when
         self._active = 0  # items firing: waiting their turn, waking the robot, announcing or ringing
         self._active_ids: set[str] = set()  # their ids
         self._retry_after: dict[str, float] = {}  # a one-off not said yet is tried again then (time.monotonic())
@@ -573,7 +573,7 @@ class AlarmClock:
         self._on_loop(stop_for_nap)
 
     def snooze(self, minutes: float) -> Entry | str:
-        """Stop the alarm ringing (or that just stopped on its own) and ring it again in ``minutes``; or say why not."""
+        """Stop the alarm ringing (or that just rang out on its own) and ring it again in ``minutes``; or say why not."""
         entry = self._ringing
         if entry is None and self._last_rung is not None:
             rung, stopped_at = self._last_rung
@@ -838,8 +838,10 @@ class AlarmClock:
                         )
                 finally:
                     if rings:
+                        ended = self._ring_stop
                         self._ringing, self._ring_stop = None, None
-                        self._last_rung = (entry, time.monotonic())
+                        if ended is not None and not ended.is_set() and not entry.cancelled and not self._closed:
+                            self._last_rung = (entry, time.monotonic())  # rang out on its own: still snoozable
         except Exception:
             logger.exception("Firing %s %s failed", entry.kind, entry.id)
         finally:
@@ -922,12 +924,14 @@ class AlarmClock:
             logger.warning("Could not ring the chime: %s", e)
 
     def _stop_ringing(self) -> None:
-        """Stop the ring now: its rounds end, and it no longer counts as ringing (a second "stop" finds none)."""
+        """Stop the ring now: its rounds end, and it no longer counts as ringing (a second "stop" finds none).
+
+        Stopped on purpose, it cannot be snoozed afterwards: only an alarm that rang out on its own can.
+        """
         if self._ring_stop is not None:
             self._ring_stop.set()
-        if self._ringing is not None:
-            self._last_rung = (self._ringing, time.monotonic())
         self._ringing = None
+        self._last_rung = None
 
     async def _announce(self, text: str, still_wanted: Callable[[], bool]) -> bool:
         """Have the conversation say ``text`` (the announcer rings the chime first, unless the clock does).

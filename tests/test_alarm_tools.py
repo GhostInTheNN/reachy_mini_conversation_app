@@ -279,7 +279,10 @@ async def test_snooze_for_the_usual_time_or_as_asked(tmp_path: Path, monkeypatch
     assert "from 1 to 60" in (await SnoozeAlarm()(deps, minutes=0.5))["error"]
     assert "from 1 to 60" in (await SnoozeAlarm()(deps, minutes=90))["error"]
     assert "must be a number" in (await SnoozeAlarm()(deps, minutes="five"))["error"]
-    result = await SnoozeAlarm()(deps, minutes=5)  # just after it stopped: still snoozable
+    assert (await SnoozeAlarm()(deps, minutes=5))["status"] == "no alarm is ringing"  # snoozed already
+    again = alarms.add_alarm(_local("2026-12-29 06:01"), "", (6, 1))
+    await _ring(alarms, again)
+    result = await SnoozeAlarm()(deps, minutes=5)
     assert result["snoozed_until"] == "06:05"
 
 
