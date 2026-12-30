@@ -152,6 +152,24 @@ def test_a_failed_move_opens_the_mic_again() -> None:
     assert nap._mic_held_until < time.monotonic() + 3.0
 
 
+def test_a_nap_tells_its_listeners_first() -> None:
+    """A nap asked for calls its listeners (a ringing alarm stops) before the robot lies down; not once closed."""
+    robot = FakeRobot(0.0)
+    manager = MagicMock()
+    manager.head_tracking_enabled = False
+    manager.park_body_at_front.return_value = True
+    nap = NapController(robot, manager)
+    heard: list[list[str]] = []
+    nap.on_nap(lambda: heard.append(list(robot.calls)))
+    nap.on_nap(MagicMock(side_effect=RuntimeError("broken")))  # a failing listener does not stop the nap
+    assert nap.nap()["status"].startswith("napping")
+    assert heard == [[]]
+    nap.wake()
+    nap.close()
+    assert "error" in nap.nap()
+    assert len(heard) == 1
+
+
 def test_speech_heard_while_the_nap_goes_down_does_not_wake_it() -> None:
     """The nap counts from when the robot is down: speech that began before that is the turn that asked for it."""
     robot = FakeRobot(0.0)

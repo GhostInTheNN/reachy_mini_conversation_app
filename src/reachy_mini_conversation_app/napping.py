@@ -21,7 +21,7 @@ import time
 import wave
 import logging
 import threading
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from contextlib import contextmanager
 
 import numpy as np
@@ -81,6 +81,7 @@ class NapController:
         self._mic_held_until = 0.0
         self._mic_hold_lock = threading.Lock()
         self._follow_face_on_wake = False
+        self._on_nap: list[Callable[[], None]] = []
 
     @property
     def napping(self) -> bool:
@@ -147,11 +148,20 @@ class NapController:
         settled = self._nap_settled_at
         return settled is None or speech_started_at < settled
 
+    def on_nap(self, callback: Callable[[], None]) -> None:
+        """Call ``callback`` (quick, on the napping thread) whenever a nap is asked for: an alarm stops ringing."""
+        self._on_nap.append(callback)
+
     def nap(self) -> dict[str, Any]:
         """Park the body at front, stop the movement loop and run the sleep move; blocks until done."""
         with self._lock:
             if self._closed:
                 return {"error": "the app is shutting down"}
+            for callback in self._on_nap:
+                try:
+                    callback()
+                except Exception as e:
+                    logger.warning("A nap listener failed: %s", e)
             if self.resting:
                 return {"status": "already napping"}
             # Up with the movement loop stopped (it would not restart): lie down from there, loop already down.

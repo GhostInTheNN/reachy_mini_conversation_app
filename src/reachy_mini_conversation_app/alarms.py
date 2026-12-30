@@ -474,6 +474,8 @@ class AlarmClock:
         self._unsaved: tuple[int, dict[str, Any]] | None = None
         self._writer: asyncio.Task[None] | None = None
         self._closed = False  # the app is stopping: nothing fires, wakes the robot or rings from now on
+        if nap is not None and callable(getattr(nap, "on_nap", None)):
+            nap.on_nap(self._napping)  # a nap stops a ringing alarm, as stop_alarm does
         if path is None:
             logger.warning("No instance directory: alarms and reminders are kept in memory only")
         elif entries:
@@ -559,6 +561,16 @@ class AlarmClock:
         self._stop_ringing()
         logger.info("Alarm %s stopped", entry.id)
         return entry
+
+    def _napping(self) -> None:
+        """Stop the alarm ringing, the robot is taking a nap (the nap tool, or a doze); from any thread."""
+
+        def stop_for_nap() -> None:
+            if self._ringing is not None:
+                logger.info("Alarm %s stopped: the robot is taking a nap", self._ringing.id)
+                self._stop_ringing()
+
+        self._on_loop(stop_for_nap)
 
     def snooze(self, minutes: float) -> Entry | str:
         """Stop the alarm ringing (or that just stopped on its own) and ring it again in ``minutes``; or say why not."""
@@ -788,7 +800,8 @@ class AlarmClock:
         """Fire ``entry`` on its own task, after any firing before it."""
         self._active += 1
         self._active_ids.add(entry.id)
-        task = asyncio.get_running_loop().create_task(self._fire(entry, at, late), name=f"alarm-{entry.id}")
+        loop = self._loop = asyncio.get_running_loop()
+        task = loop.create_task(self._fire(entry, at, late), name=f"alarm-{entry.id}")
         self._firing.add(task)
         task.add_done_callback(self._firing.discard)
 
@@ -810,10 +823,15 @@ class AlarmClock:
                     self._ringing, self._ring_stop = entry, asyncio.Event()
                 try:
                     await self._wait_for_quiet()
-                    await self._wake()
-                    if rings and self._ring_stop is not None:
-                        said = await self._ring(entry, at, self._ring_stop)
+                    stop = self._ring_stop
+                    if rings and stop is not None and stop.is_set():
+                        # Stopped, snoozed or napped through before it began: it does not get the robot up.
+                        said = not self._closed
+                    elif rings and stop is not None:
+                        await self._wake()
+                        said = await self._ring(entry, at, stop)
                     elif not rings and not entry.cancelled and not self._closed:
+                        await self._wake()
                         await self._ring_chime()
                         said = await self._announce(
                             self._said(entry, at, late), lambda: not entry.cancelled and not self._closed

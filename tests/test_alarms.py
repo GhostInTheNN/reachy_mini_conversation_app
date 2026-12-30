@@ -1139,3 +1139,69 @@ async def test_snoozing_a_one_off_that_was_not_announced_is_not_said_as_missed(
     assert isinstance(snoozed, Entry) and snoozed.firing is None
     alarm_clock._fire_due(wall.now)
     assert alarm_clock._firing == set()
+
+
+# --- naps ---------------------------------------------------------------------------------------------------------
+
+
+class _Nap:
+    """A NapController: tells its listeners when a nap is asked for, and counts the wakes."""
+
+    def __init__(self) -> None:
+        """Start awake."""
+        self.napping = False
+        self.wakes = 0
+        self.listeners: list[Any] = []
+
+    def on_nap(self, callback: Any) -> None:
+        """Call ``callback`` when a nap is asked for."""
+        self.listeners.append(callback)
+
+    def nap(self) -> dict[str, Any]:
+        """Lie down."""
+        for callback in self.listeners:
+            callback()
+        self.napping = True
+        return {"status": "napping"}
+
+    def wake(self) -> dict[str, Any]:
+        """Get up."""
+        self.wakes += 1
+        self.napping = False
+        return {"status": "awake"}
+
+
+@pytest.mark.asyncio
+async def test_a_nap_stops_a_ringing_alarm(tmp_path: Path) -> None:
+    """Told to nap while the alarm rings (on the nap's own thread): the ring stops and the robot stays down."""
+    nap = _Nap()
+    alarm_clock, wall, announcer = _clock(tmp_path, nap=nap)
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "", (7, 0))
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await _until(lambda: len(announcer.said) >= 1)
+    await asyncio.to_thread(nap.nap)
+    await asyncio.wait_for(_settle(alarm_clock), 1.0)
+    rounds = len(announcer.said)
+    await asyncio.sleep(0.15)
+    assert len(announcer.said) == rounds and alarm_clock.ringing() is None
+    assert nap.napping and nap.wakes == 0
+    assert alarm_clock.entries() == []  # heard: a one-off is done
+
+
+@pytest.mark.asyncio
+async def test_a_nap_while_an_alarm_waits_for_quiet_keeps_the_robot_down(tmp_path: Path) -> None:
+    """Due during the turn that asks for a nap: it does not ring, nor get the robot back up."""
+    nap = _Nap()
+    alarm_clock, wall, announcer = _clock(tmp_path, nap=nap)
+    busy = threading.Event()
+    busy.set()
+    alarm_clock._busy = busy.is_set
+    alarm_clock.add_alarm(_local("2026-12-29 07:00"), "", (7, 0))
+    wall.set("2026-12-29 07:00")
+    alarm_clock._fire_due(wall.now)
+    await asyncio.sleep(0.02)
+    await asyncio.to_thread(nap.nap)
+    busy.clear()
+    await _settle(alarm_clock)
+    assert announcer.said == [] and nap.napping and nap.wakes == 0
