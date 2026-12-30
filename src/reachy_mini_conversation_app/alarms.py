@@ -240,6 +240,18 @@ def next_occurrence(clock: tuple[int, int], days: Iterable[int], zone: tzinfo, a
     raise ValueError(f"no {clock[0]:02d}:{clock[1]:02d} after {after.isoformat()}")  # never: some day matches
 
 
+def _in_reach(day: date, today: date, text: str) -> None:
+    """Refuse a day surely more than ``MAX_AHEAD`` away, or gone, before any instant is computed from it.
+
+    Near the calendar's ends that would overflow. Dates only, a day's margin either way for the time zones: the
+    exact limit is checked on the instant, with the same words.
+    """
+    if day - today > MAX_AHEAD + timedelta(days=1):
+        raise ValueError("that is more than a year away")
+    if today - day > timedelta(days=1):
+        raise ValueError(f"{text!r} has already passed")
+
+
 def _parse_day(text: str, clock: tuple[int, int], now: datetime, zone: tzinfo) -> datetime:
     """Return when ``clock`` falls on the day ``text`` names: today, tomorrow, a weekday (the next one) or a date.
 
@@ -262,8 +274,7 @@ def _parse_day(text: str, clock: tuple[int, int], now: datetime, zone: tzinfo) -
     except ValueError:
         pass
     else:
-        if named.year > today.year + 2:  # out of reach, and near enough the calendar's end to overflow
-            raise ValueError("that is more than a year away")
+        _in_reach(named, today, text)
         return wall_time(named, clock, zone)
     raise ValueError(f"{text!r} is not a day; give today, tomorrow, a weekday or a date like 2027-01-31")
 
@@ -291,10 +302,7 @@ def _resolve_time(time_text: str, day: str | None, now: datetime, zone: tzinfo) 
             parsed = datetime.fromisoformat(raw)
         except ValueError as e:
             raise ValueError(f"{time_text!r} is not a date and time like 2027-01-31T07:30") from e
-        if parsed.year > now.year + 2:  # out of reach, and near enough the calendar's end to overflow
-            raise ValueError("that is more than a year away")
-        if parsed.year < now.year - 2:
-            raise ValueError(f"{time_text!r} has already passed")
+        _in_reach(parsed.date(), now.astimezone(zone).date(), time_text)
         if parsed.tzinfo is None:
             clock = (parsed.hour, parsed.minute)
             at = wall_time(parsed.date(), clock, zone)

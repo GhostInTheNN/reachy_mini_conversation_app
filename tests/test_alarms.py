@@ -6,7 +6,7 @@ import logging
 import threading
 from typing import Any
 from pathlib import Path
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 from unittest.mock import MagicMock
 
@@ -258,6 +258,18 @@ def test_dates_at_the_ends_of_the_calendar_are_refused(time_text: str, day: str 
     """Years away, past or ahead, in any zone: a ValueError that says why, never an OverflowError."""
     with pytest.raises(ValueError, match="already passed|more than a year|out of range"):
         resolve_time(time_text, day, _local("2026-12-29 08:00"), ZoneInfo(zone))
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "Pacific/Kiritimati", "Etc/GMT+12"])
+def test_more_than_a_year_away_means_just_that(zone: str) -> None:
+    """The limit is a year (MAX_AHEAD), as the error says: a year ahead is set, a little over a year is refused."""
+    here = ZoneInfo(zone)
+    now = datetime(2026, 12, 29, 8, 0, tzinfo=here).astimezone(UTC)
+    at, _clock = resolve_time("2027-12-29T08:00", None, now, here)
+    assert at - now == alarms_module.MAX_AHEAD - timedelta(days=1)
+    for time_text, day in [("2027-12-31T08:00", None), ("08:00", "2027-12-31"), ("2028-06-01T08:00", None)]:
+        with pytest.raises(ValueError, match="more than a year away"):
+            resolve_time(time_text, day, now, here)
 
 
 def test_when_is_said_naturally() -> None:
