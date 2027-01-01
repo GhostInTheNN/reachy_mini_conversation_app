@@ -426,6 +426,31 @@ async def test_snooze_for_the_usual_time_or_as_asked(tmp_path: Path, monkeypatch
     assert result["snoozed_until"] == "06:05"
 
 
+@pytest.mark.asyncio
+async def test_a_plain_snooze_leaves_minutes_out_for_the_configured_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model gives minutes only for a number the user said; left out, the setting applies, named in the spec."""
+    monkeypatch.setattr(config, "ALARM_SNOOZE_MIN", 9.0)
+    spec = SnoozeAlarm().spec()
+    assert "only when the user says a number" in spec["description"]
+    assert "leave minutes out" in spec["description"] and "Never pick a number" in spec["description"]
+    assert spec["description"].endswith("The default is 9 minutes.")
+    assert "Only if they said a number" in spec["parameters"]["properties"]["minutes"]["description"]
+    assert spec["parameters"]["required"] == []
+    monkeypatch.setattr(config, "ALARM_SNOOZE_MIN", 7.5)
+    assert SnoozeAlarm().spec()["description"].endswith("The default is 7.5 minutes.")  # read at spec time
+
+    monkeypatch.setattr(config, "ALARM_SNOOZE_MIN", 9.0)
+    deps, alarms = _deps(tmp_path)
+    alarm = alarms.add_alarm(_local("2026-12-29 06:00"), "", (6, 0))
+    assert isinstance(alarm, Entry)
+    await _ring(alarms, alarm)
+    result = await SnoozeAlarm()(deps)
+    assert result["status"] == "snoozed" and result["snoozed_until"] == "06:09"
+    await asyncio.gather(*alarms._firing)
+
+
 # --- settings and wiring ------------------------------------------------------------------------------------------
 
 
