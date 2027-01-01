@@ -399,13 +399,28 @@ def _in_minutes(span: timedelta) -> str:
     return describe_duration(round(span.total_seconds() / 60) * 60)
 
 
+def _reading(clock: tuple[int, int], now: datetime, zone: tzinfo) -> tuple[str, str, bool]:
+    """Say when one reading of a time of day falls, how to set it, and whether it passed only a little while ago.
+
+    Just passed, it is set with day 'tomorrow', so neither check asks again.
+    """
+    wanted = f"{clock[0]:02d}:{clock[1]:02d}"
+    later = next_occurrence(clock, (), zone, now)
+    earlier = wall_time(later.astimezone(zone).date() - timedelta(days=1), clock, zone)
+    if now - earlier < RECENTLY_PASSED:
+        said = f"{wanted} passed {_in_minutes(now - earlier)} ago (next {describe_when(later, now, zone)})"
+        return said, f"'{wanted}' with day 'tomorrow'", True
+    return f"{wanted} is {describe_when(later, now, zone)}, in {_in_minutes(later - now)}", f"'{wanted}'", False
+
+
 def am_or_pm(time_text: str, day: str | None, at: datetime, now: datetime, zone: tzinfo) -> str | None:
     """Return why a time of day should be checked with the user for am or pm, or None if it need not be.
 
     The tools ask for 24-hour times, so a zero-padded hour ("01:16") or one of two digits is taken as given. A
-    single-digit hour from 1 to 9 with no am or pm ("1:16", "7") is more likely the user's 12-hour words passed on;
-    read as the morning, it is checked when it falls more than ``AM_OR_PM_AFTER`` away, as the afternoon or
-    evening reading is then nearer (or just passed). Only without a day: with one the time was thought through.
+    single-digit hour from 1 to 9 with no am or pm ("1:16", "9:30") is more likely the user's 12-hour words passed
+    on; read as the morning, it is checked when it falls more than ``AM_OR_PM_AFTER`` away or passed under
+    ``RECENTLY_PASSED`` ago, as the afternoon or evening reading is then as likely. Checked before
+    ``passed_just_now``, so both readings are named. Only without a day: with one the time was thought through.
     ``at`` is the instant ``resolve_time`` made of it.
     """
     if day and day.strip():
@@ -414,20 +429,16 @@ def am_or_pm(time_text: str, day: str | None, at: datetime, now: datetime, zone:
     if match is None or match.group(3) is not None or len(match.group(1)) != 1:
         return None
     hour, minute = int(match.group(1)), int(match.group(2) or 0)
-    if not 1 <= hour <= 9 or at - now <= AM_OR_PM_AFTER:
+    if not 1 <= hour <= 9:
         return None
-    morning, evening = f"{hour:02d}:{minute:02d}", f"{hour + 12:02d}:{minute:02d}"
-    later = next_occurrence((hour + 12, minute), (), zone, now)
-    earlier = wall_time(later.astimezone(zone).date() - timedelta(days=1), (hour + 12, minute), zone)
-    if now - earlier < RECENTLY_PASSED:
-        evening_is = f"passed {_in_minutes(now - earlier)} ago"
-    else:
-        evening_is = f"is {describe_when(later, now, zone)}"
+    morning, set_morning, morning_just_passed = _reading((hour, minute), now, zone)
+    if at - now <= AM_OR_PM_AFTER and not morning_just_passed:
+        return None
+    evening, set_evening, _ = _reading((hour + 12, minute), now, zone)
     return (
-        f"{time_text.strip()!r} has no am or pm (it is now {local_clock(now, zone)}). As {morning} it is "
-        f"{describe_when(at, now, zone)}, in {_in_minutes(at - now)}; {evening} {evening_is}. "
-        f"Nothing is set. Ask the user whether they meant am or pm, then call again with the 24-hour time, "
-        f"'{morning}' or '{evening}'. For a time from now, like 'in 5 minutes', give in_minutes or in_hours instead."
+        f"{time_text.strip()!r} has no am or pm (it is now {local_clock(now, zone)}). {morning}; {evening}. "
+        f"Nothing is set. Ask the user whether they meant am or pm, then call again with {set_morning} or "
+        f"{set_evening}. For a time from now, like 'in 5 minutes', give in_minutes or in_hours instead."
     )
 
 

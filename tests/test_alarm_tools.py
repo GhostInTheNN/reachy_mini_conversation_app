@@ -286,38 +286,72 @@ async def test_a_time_not_just_passed_is_set_as_before(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("tool", "extra"), [(SetAlarm, {}), (SetReminder, {"text": "x"})])
 @pytest.mark.parametrize(
-    ("now", "time_text", "readings", "morning"),
+    ("now", "time_text", "readings", "answers"),
     [
         # The pm reading passed a few minutes ago: the 12-hour words for "in a minute", from a stale now.
         (
             "2026-12-29 13:30",
             "1:16",
-            "As 01:16 it is tomorrow at 01:16, in 11 hours 46 minutes; 13:16 passed 14 minutes ago.",
-            "01:16",
+            "01:16 is tomorrow at 01:16, in 11 hours 46 minutes; "
+            "13:16 passed 14 minutes ago (next tomorrow at 13:16). Nothing is set.",
+            "call again with '01:16' or '13:16' with day 'tomorrow'.",
         ),
         (
             "2026-12-29 13:30",
             "3:00",
-            "As 03:00 it is tomorrow at 03:00, in 13 hours 30 minutes; 15:00 is today at 15:00.",
-            "03:00",
+            "03:00 is tomorrow at 03:00, in 13 hours 30 minutes; 15:00 is today at 15:00, in 1 hour 30 minutes.",
+            "call again with '03:00' or '15:00'.",
         ),
-        ("2026-12-29 14:00", "7", "As 07:00 it is tomorrow at 07:00, in 17 hours; 19:00 is today at 19:00.", "07:00"),
+        (
+            "2026-12-29 14:00",
+            "7",
+            "07:00 is tomorrow at 07:00, in 17 hours; 19:00 is today at 19:00, in 5 hours.",
+            "call again with '07:00' or '19:00'.",
+        ),
+        # The morning reading just passed: "half nine" may well be tonight, so both are named.
+        (
+            "2026-12-29 10:00",
+            "9:30",
+            "09:30 passed 30 minutes ago (next tomorrow at 09:30); 21:30 is today at 21:30, in 11 hours 30 minutes.",
+            "call again with '09:30' with day 'tomorrow' or '21:30'.",
+        ),
     ],
 )
-async def test_a_single_digit_hour_far_off_is_checked_for_am_or_pm(
-    tmp_path: Path, tool: Any, extra: dict[str, Any], now: str, time_text: str, readings: str, morning: str
+async def test_a_single_digit_hour_in_doubt_is_checked_for_am_or_pm(
+    tmp_path: Path, tool: Any, extra: dict[str, Any], now: str, time_text: str, readings: str, answers: str
 ) -> None:
-    """'1:16' with no am or pm, set for the small hours when the afternoon is nearer: the model is told to ask."""
+    """'1:16' or '9:30' with no am or pm, where the other half of the day is as likely: both readings are named."""
     deps, alarms = _deps(tmp_path, now)
     result = await tool()(deps, time=time_text, **extra)
     assert result["status"] == "needs confirmation" and result["now"] == now[-5:]
     reason = result["reason"]
     assert reason.startswith(f"{time_text!r} has no am or pm (it is now {now[-5:]}). {readings}")
-    assert "Ask the user whether they meant am or pm" in reason and "in_minutes" in reason
+    assert f"Ask the user whether they meant am or pm, then {answers}" in reason and "in_minutes" in reason
     assert "error" not in result and alarms.entries() == []
 
-    result = await tool()(deps, time=morning, **extra)  # the 24-hour time, once the user said am
-    assert result["status"].endswith(" set") and result["when"] == f"tomorrow at {morning}"
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "extra"), [(SetAlarm, {}), (SetReminder, {"text": "x"})])
+@pytest.mark.parametrize(
+    ("now", "kwargs", "when"),
+    [
+        # Each answer the reasons above name is set straight away: no check asks again.
+        ("2026-12-29 13:30", {"time": "01:16"}, "tomorrow at 01:16"),
+        ("2026-12-29 13:30", {"time": "13:16", "day": "tomorrow"}, "tomorrow at 13:16"),
+        ("2026-12-29 13:30", {"time": "15:00"}, "today at 15:00"),
+        ("2026-12-29 10:00", {"time": "09:30", "day": "tomorrow"}, "tomorrow at 09:30"),
+        ("2026-12-29 10:00", {"time": "21:30"}, "today at 21:30"),
+        ("2026-12-29 10:00", {"time": "9:30", "day": "tomorrow"}, "tomorrow at 09:30"),  # any day: not checked
+    ],
+)
+async def test_the_answer_to_am_or_pm_is_set_without_asking_again(
+    tmp_path: Path, tool: Any, extra: dict[str, Any], now: str, kwargs: dict[str, Any], when: str
+) -> None:
+    """The 24-hour time, with the day a reading that just passed needs: set, not checked a second time."""
+    deps, alarms = _deps(tmp_path, now)
+    result = await tool()(deps, **kwargs, **extra)
+    assert result["status"].endswith(" set") and result["when"] == when
+    assert len(alarms.entries()) == 1
 
 
 @pytest.mark.asyncio

@@ -113,7 +113,7 @@ class SetAlarm(Tool):
                     # A repeating alarm first rings on the first of its days from the time given on.
                     at = next_occurrence(clock, days, zone, at - timedelta(seconds=1))
                 else:
-                    reason = passed_just_now(time_text, day, at, now, zone) or am_or_pm(time_text, day, at, now, zone)
+                    reason = am_or_pm(time_text, day, at, now, zone) or passed_just_now(time_text, day, at, now, zone)
                     if reason is not None:
                         return {"status": "needs confirmation", "reason": reason, "now": local_clock(now, zone)}
         except ValueError as e:

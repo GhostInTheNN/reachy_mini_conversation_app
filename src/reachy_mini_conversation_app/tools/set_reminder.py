@@ -89,7 +89,7 @@ class SetReminder(Tool):
                 at = after_delay(delay_s, now)
             elif time_text:
                 at, _clock = resolve_time(time_text, day, now, zone)
-                reason = passed_just_now(time_text, day, at, now, zone) or am_or_pm(time_text, day, at, now, zone)
+                reason = am_or_pm(time_text, day, at, now, zone) or passed_just_now(time_text, day, at, now, zone)
                 if reason is not None:
                     return {"status": "needs confirmation", "reason": reason, "now": local_clock(now, zone)}
             else:
