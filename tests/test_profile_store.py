@@ -70,3 +70,12 @@ def test_bundled_profiles_enable_head_tracking_by_default() -> None:
         profile = read_profile_from_directory(profile_name, DEFAULT_PROFILES_DIRECTORY / profile_name)
 
         assert "head_tracking" in profile.default_tools, profile_name
+
+
+def test_packaged_default_profile_describes_the_body_not_an_identity() -> None:
+    """The backend supplies the agent's identity, so the default profile must not give it another one."""
+    instructions = read_profile_from_directory("default", DEFAULT_PROFILES_DIRECTORY / "default").instructions
+
+    assert "## YOUR BODY" in instructions
+    assert "You are" not in instructions
+    assert "IDENTITY" not in instructions

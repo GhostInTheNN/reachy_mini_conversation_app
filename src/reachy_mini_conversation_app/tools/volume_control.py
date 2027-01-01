@@ -19,7 +19,7 @@ class VolumeControl(Tool):
 
     name = "volume_control"
     description = (
-        "Read or change Reachy's own speaker or microphone volume (0-100). Omit 'level' to read the current "
+        "Read or change your own speaker or microphone volume (0-100). Omit 'level' to read the current "
         "value; call without 'level' first when the user asks for a relative change like 'louder' or 'quieter'. "
     )
     parameters_schema = {

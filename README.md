@@ -198,6 +198,8 @@ HF_REALTIME_WS_URL=ws://<your-laptop-lan-ip>:8765/v1/realtime
 REALTIME_API_KEY=<your-server-key>
 ```
 
+The bundled `default` profile describes only the robot's body and how to speak through it, not who the agent is: the backend supplies the identity.
+
 If the backend stays bound to loopback on your laptop, you can forward it into the robot over SSH instead:
 
 ```bash

@@ -131,7 +131,7 @@ class RobotStatus(Tool):
 
     name = "robot_status"
     description = (
-        "Read Reachy's own status. Topics: 'name' for the robot's configured name, 'software' for the running "
+        "Read your own status. Topics: 'name' for the robot's configured name, 'software' for the running "
         "version (there is no update check), 'wifi' for the IP address and the network it is connected "
         "to, 'imu' for which way the head is tilted, whether it "
         "is moving, and its temperature, 'apps' for the apps installed on the robot."
