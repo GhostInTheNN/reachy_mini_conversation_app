@@ -42,6 +42,7 @@ from __future__ import annotations
 import os
 import re
 import json
+import math
 import time
 import shutil
 import asyncio
@@ -65,6 +66,8 @@ ALARMS_FILE_VERSION = 1
 MAX_ENTRIES = 50
 MAX_AHEAD = timedelta(days=366)
 MAX_TEXT_CHARS = 200
+# A time of day that passed less than this long ago is checked with the user before it is set for tomorrow.
+RECENTLY_PASSED = timedelta(hours=2)
 TICK_S = 1.0
 POLL_S = 0.2
 # A due item waits at most this long for the conversation turn under way to end; then it is said anyway.
@@ -321,6 +324,60 @@ def _resolve_time(time_text: str, day: str | None, now: datetime, zone: tzinfo) 
     if at - now > MAX_AHEAD:
         raise ValueError("that is more than a year away")
     return at, clock
+
+
+def parse_delay(in_minutes: object, in_hours: object) -> float | None:
+    """Return the delay in seconds ``in_minutes`` and ``in_hours`` add up to, or None if neither is given.
+
+    Raises ValueError, with a reason the model can pass on, for a value that is not a number, 0 or more.
+    """
+    total, given = 0.0, False
+    for unit, value, factor in (("in_hours", in_hours, 3600.0), ("in_minutes", in_minutes, 60.0)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{unit} must be a number, 0 or more")
+        total += float(value) * factor
+        given = True
+    return total if given else None
+
+
+def after_delay(delay_s: float, now: datetime) -> datetime:
+    """Return the instant ``delay_s`` seconds after ``now``; raise ValueError if the delay is nothing or too long."""
+    if delay_s < 1.0:
+        raise ValueError("the delay must be more than 0")
+    if delay_s > MAX_AHEAD.total_seconds():
+        raise ValueError("that is more than a year away")
+    return now + timedelta(seconds=round(delay_s))
+
+
+def local_clock(at: datetime, zone: tzinfo) -> str:
+    """Return the local wall time of ``at``, "HH:MM"."""
+    return at.astimezone(zone).strftime("%H:%M")
+
+
+def passed_just_now(time_text: str, day: str | None, at: datetime, now: datetime, zone: tzinfo) -> str | None:
+    """Return why a time of day should be checked with the user before it is set, or None if it need not be.
+
+    A time of day given without a day falls tomorrow once it has passed today. When it passed only a little while
+    ago (under ``RECENTLY_PASSED``), it was more likely worked out from a stale idea of the time now, for "in a
+    minute", than meant for tomorrow. ``at`` is the instant ``resolve_time`` made of it.
+    """
+    if (day and day.strip()) or re.match(r"^\d{4}-\d{2}-\d{2}", time_text.strip()):
+        return None
+    today = now.astimezone(zone).date()
+    if at.astimezone(zone).date() == today:
+        return None
+    clock = parse_clock(time_text.strip())
+    earlier = wall_time(today, clock, zone)
+    if not timedelta(0) <= now - earlier < RECENTLY_PASSED:
+        return None
+    wanted = f"{clock[0]:02d}:{clock[1]:02d}"
+    return (
+        f"{wanted} already passed today (it is now {local_clock(now, zone)}), so it would be tomorrow at {wanted}. "
+        "Nothing is set. Ask the user whether they meant tomorrow; if so, call again with day 'tomorrow'. "
+        "For a time from now, like 'in 5 minutes', give in_minutes or in_hours instead of a time."
+    )
 
 
 def describe_when(at: datetime, now: datetime, zone: tzinfo) -> str:

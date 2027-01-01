@@ -94,6 +94,7 @@ async def test_set_an_alarm_for_tomorrow(tmp_path: Path) -> None:
         "label": "gym",
         "when": "tomorrow at 07:00",
         "in": "25 hours",
+        "now": "06:00",
     }
     assert alarms.entries()[0].due == _local("2026-12-30 07:00")
 
@@ -132,6 +133,17 @@ async def test_set_a_repeating_alarm(tmp_path: Path, now: str, kwargs: dict[str,
         ({"time": "9999-12-31T23:59"}, "more than a year"),
         ({"time": "23:59", "day": "9999-12-31", "repeat": "daily"}, "more than a year"),
         ({}, "give a time"),
+        ({"label": "tea"}, "or a delay (in_minutes, in_hours)"),
+        ({"time": "07:00", "in_minutes": 5}, "not both"),
+        ({"time": "07:00", "in_hours": 0}, "not both"),
+        ({"in_minutes": 5, "repeat": "daily"}, "rings once"),
+        ({"in_hours": 1, "repeat": "mon,wed"}, "rings once"),
+        ({"in_minutes": -5}, "0 or more"),
+        ({"in_minutes": True}, "must be a number"),
+        ({"in_hours": "two"}, "must be a number"),
+        ({"in_minutes": float("inf")}, "must be a number"),
+        ({"in_minutes": 0}, "more than 0"),
+        ({"in_hours": 24 * 400}, "more than a year"),
     ],
 )
 async def test_a_bad_alarm_is_refused_with_the_reason(tmp_path: Path, kwargs: dict[str, Any], message: str) -> None:
@@ -143,10 +155,119 @@ async def test_a_bad_alarm_is_refused_with_the_reason(tmp_path: Path, kwargs: di
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "due", "when", "in_"),
+    [
+        ({"in_minutes": 1}, "2026-12-29 13:31", "today at 13:31", "1 minute"),
+        ({"in_hours": 1, "in_minutes": 30}, "2026-12-29 15:00", "today at 15:00", "1 hour 30 minutes"),
+        ({"in_hours": 11}, "2026-12-30 00:30", "tomorrow at 00:30", "11 hours"),
+        ({"in_minutes": 20, "repeat": "none", "label": "tea"}, "2026-12-29 13:50", "today at 13:50", "20 minutes"),
+    ],
+)
+async def test_set_an_alarm_after_a_delay(
+    tmp_path: Path, kwargs: dict[str, Any], due: str, when: str, in_: str
+) -> None:
+    """'In a minute' is a delay from the clock's now, not a clock time the model works out: a one-off alarm."""
+    deps, alarms = _deps(tmp_path, "2026-12-29 13:30")
+    result = await SetAlarm()(deps, **kwargs)
+    assert result["status"] == "alarm set"
+    assert (result["when"], result["in"], result["now"]) == (when, in_, "13:30")
+    assert "repeats" not in result
+    entry = alarms.entries()[0]
+    assert entry.due == _local(due) and not entry.repeats and entry.clock is None
+    if "label" in kwargs:
+        assert result["label"] == "tea"
+
+
+def test_the_set_tools_take_a_delay_and_say_when_to() -> None:
+    """Both tools take in_minutes/in_hours and tell the model to use them for 'from now'; set_alarm's time is optional."""
+    assert SetAlarm.parameters_schema["required"] == []
+    for tool in (SetAlarm, SetReminder):
+        assert {"in_minutes", "in_hours", "time", "day"} <= set(tool.parameters_schema["properties"])
+        assert "minutes from now" in tool.description and "never work out a clock time" in tool.description
+        assert "needs confirmation" in tool.description
+
+
+# --- a time of day that has just passed ----------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "extra"), [(SetAlarm, {}), (SetReminder, {"text": "x"})])
+@pytest.mark.parametrize(
+    ("now", "time_text", "passed"),
+    [
+        ("2026-12-29 13:30", "13:16", "13:16"),  # the time worked out from a stale idea of now, for "in a minute"
+        ("2026-12-29 13:30", "1:16 pm", "13:16"),
+        ("2026-12-29 13:30", "13:30", "13:30"),  # this very minute
+        ("2026-12-29 13:30", "11:31", "11:31"),  # just under two hours ago
+        ("2026-12-29 00:30", "00:10", "00:10"),  # just after midnight
+    ],
+)
+async def test_a_time_that_just_passed_is_checked_not_set(
+    tmp_path: Path, tool: Any, extra: dict[str, Any], now: str, time_text: str, passed: str
+) -> None:
+    """Passed today a little while ago, with no day: not quietly set for tomorrow; the model is told to ask."""
+    deps, alarms = _deps(tmp_path, now)
+    result = await tool()(deps, time=time_text, **extra)
+    clock_now = now[-5:]
+    assert result["status"] == "needs confirmation" and result["now"] == clock_now
+    assert result["reason"].startswith(f"{passed} already passed today (it is now {clock_now})")
+    assert "day 'tomorrow'" in result["reason"] and "in_minutes" in result["reason"]
+    assert "error" not in result and alarms.entries() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "extra"), [(SetAlarm, {}), (SetReminder, {"text": "x"})])
+async def test_a_time_that_just_passed_is_set_for_tomorrow_once_confirmed(
+    tmp_path: Path, tool: Any, extra: dict[str, Any]
+) -> None:
+    """The user meant tomorrow: the model says so with day 'tomorrow', and it is set."""
+    deps, alarms = _deps(tmp_path, "2026-12-29 13:30")
+    assert (await tool()(deps, time="13:16", **extra))["status"] == "needs confirmation"
+    result = await tool()(deps, time="13:16", day="tomorrow", **extra)
+    assert result["status"].endswith(" set") and result["when"] == "tomorrow at 13:16" and result["now"] == "13:30"
+    assert [entry.due for entry in alarms.entries()] == [_local("2026-12-30 13:16")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "extra"), [(SetAlarm, {}), (SetReminder, {"text": "x"})])
+@pytest.mark.parametrize(
+    ("now", "kwargs", "when"),
+    [
+        ("2026-12-29 13:30", {"time": "11:30"}, "tomorrow at 11:30"),  # two hours ago or more: tomorrow, as asked
+        ("2026-12-29 13:30", {"time": "07:00"}, "tomorrow at 07:00"),
+        ("2026-12-29 13:30", {"time": "13:45"}, "today at 13:45"),  # still to come today
+        ("2026-12-29 13:30", {"time": "13:16", "day": "tomorrow"}, "tomorrow at 13:16"),  # the day said
+        ("2026-12-29 13:30", {"time": "13:16", "day": "wednesday"}, "tomorrow at 13:16"),
+        ("2026-12-29 13:30", {"time": "2026-12-30T13:16"}, "tomorrow at 13:16"),  # a date and time
+        ("2026-12-29 00:30", {"time": "23:50"}, "today at 23:50"),  # late tonight, not last night
+    ],
+)
+async def test_a_time_not_just_passed_is_set_as_before(
+    tmp_path: Path, tool: Any, extra: dict[str, Any], now: str, kwargs: dict[str, Any], when: str
+) -> None:
+    """Long passed, still to come, or with its day or date: set straight away, saying the time now."""
+    deps, alarms = _deps(tmp_path, now)
+    result = await tool()(deps, **kwargs, **extra)
+    assert result["status"].endswith(" set") and result["when"] == when and result["now"] == now[-5:]
+    assert len(alarms.entries()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_repeating_alarm_at_a_time_just_passed_starts_tomorrow(tmp_path: Path) -> None:
+    """'Every day at 13:16' said at 13:30 plainly starts tomorrow: nothing to check."""
+    deps, alarms = _deps(tmp_path, "2026-12-29 13:30")
+    result = await SetAlarm()(deps, time="13:16", repeat="daily")
+    assert result["status"] == "alarm set" and result["when"] == "tomorrow at 13:16" and result["now"] == "13:30"
+    assert alarms.entries()[0].repeats
+
+
+@pytest.mark.asyncio
 async def test_alarm_tools_without_alarms(tmp_path: Path) -> None:
     """With alarms off, every tool says so."""
     deps = _no_alarms()
     assert "turned off" in (await SetAlarm()(deps, time="07:00"))["error"]
+    assert "turned off" in (await SetAlarm()(deps, in_minutes=5))["error"]
     assert "turned off" in (await SetReminder()(deps, text="x", in_minutes=5))["error"]
     assert "turned off" in (await ListAlarmsAndReminders()(deps))["error"]
     assert "turned off" in (await CancelAlarmOrReminder()(deps, which="a1"))["error"]
@@ -163,7 +284,7 @@ async def test_set_a_reminder_after_a_delay(tmp_path: Path) -> None:
     deps, alarms = _deps(tmp_path)
     result = await SetReminder()(deps, text="check the oven", in_hours=1, in_minutes=30)
     assert result["status"] == "reminder set" and result["text"] == "check the oven"
-    assert result["when"] == "today at 07:30" and result["in"] == "1 hour 30 minutes"
+    assert result["when"] == "today at 07:30" and result["in"] == "1 hour 30 minutes" and result["now"] == "06:00"
     assert alarms.entries()[0].due == _local("2026-12-29 07:30")
 
 
@@ -172,7 +293,7 @@ async def test_set_a_reminder_at_a_time(tmp_path: Path) -> None:
     """At 18:00 on Friday."""
     deps, alarms = _deps(tmp_path)
     result = await SetReminder()(deps, text="call mum", time="18:00", day="friday")
-    assert result["when"] == "Friday at 18:00"
+    assert result["when"] == "Friday at 18:00" and result["now"] == "06:00"
     assert alarms.entries()[0].due == _local("2027-01-01 18:00")
 
 
@@ -413,6 +534,7 @@ def test_an_alarm_going_off_counts_as_interaction_for_the_idle_routine(tmp_path:
     ("tool", "kwargs"),
     [
         (SetAlarm, {"time": "07:00"}),
+        (SetAlarm, {"in_minutes": 5}),
         (SetReminder, {"text": "x", "in_minutes": 5}),
         (SetReminder, {"text": "x", "time": "18:00", "day": "today"}),
     ],
