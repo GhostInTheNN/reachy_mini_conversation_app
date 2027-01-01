@@ -382,6 +382,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_first_audio_at: float | None = None
         self._startup_greeting_sent = False
         self._greeting_item_id: str | None = None
+        # The greeting's reply called tools: its prompt stays, as the user message the batch's
+        # follow-up answers, until the turn's tools are answered.
+        self._greeting_awaits_tool_followup = False
         # The greeting waiting for start-up to settle, and whether the user took a turn (spoke, transcribed to
         # something, or typed) before it went. Kept across a dropped session until the greeting is sent or skipped.
         self._greeting_task: asyncio.Task[None] | None = None
@@ -965,6 +968,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._startup_greeting_sent = False
         self._greeting_preempted = False
         self._greeting_item_id = None
+        self._greeting_awaits_tool_followup = False
 
         if self.connection is not None:
             try:
@@ -1866,6 +1870,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 )
                 call_ids = self._tool_batch_call_ids
                 self._reset_tool_batch()
+                if not needs_response and self._greeting_awaits_tool_followup:
+                    # No follow-up will answer the greeting's tools: its prompt is done with.
+                    await self._delete_greeting_prompt(self._greeting_item_id)
                 # Requests declined while the batch had no output go first: a reply to them uses
                 # the outputs, and speech-to-speech then declines the follow-up as already answered.
                 deferred, self._deferred_creates = self._deferred_creates, []
@@ -1891,11 +1898,23 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._tool_batch_silent = False
         self._tool_batch_call_ids = set()
 
+    def _tool_turn_unanswered(self) -> bool:
+        """Whether the turn's tool calls still await their outputs or the batch's follow-up."""
+        return bool(self._in_flight_tool_calls or self._tool_batch_call_ids or self._tool_batch_needs_response)
+
     async def _delete_answered_greeting_prompt(self, response: Any) -> None:
-        """Remove the startup greeting prompt from the conversation once its own reply is done."""
+        """Remove the startup greeting prompt from the conversation once its turn is answered.
+
+        A greeting reply that calls tools is not the end of its turn: the tool batch's follow-up
+        needs the prompt as its user message, so the prompt goes once the turn has no tools left.
+        """
+        if self._greeting_awaits_tool_followup:
+            if not self._tool_turn_unanswered():
+                await self._delete_greeting_prompt(self._greeting_item_id)
+            return
         metadata = getattr(response, "metadata", None)
         if isinstance(metadata, dict) and _GREETING_METADATA_KEY in metadata:
-            await self._delete_greeting_prompt(metadata[_GREETING_METADATA_KEY])
+            item_id = metadata[_GREETING_METADATA_KEY]
         elif (
             self._greeting_create_event_id is not None
             and self._greeting_create_event_id == self._pending_create_event_id
@@ -1903,7 +1922,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         ):
             # A server that does not echo response metadata: the greeting's request is the
             # latest sent and was not refused, so this reply is the greeting's.
-            await self._delete_greeting_prompt(self._greeting_item_id)
+            item_id = self._greeting_item_id
+        else:
+            return
+        if item_id is not None and item_id == self._greeting_item_id and self._tool_turn_unanswered():
+            logger.debug("The greeting's reply called tools; keeping its prompt for their follow-up")
+            self._greeting_awaits_tool_followup = True
+            return
+        await self._delete_greeting_prompt(item_id)
 
     async def _delete_greeting_prompt(self, item_id: Any) -> None:
         """Remove the startup greeting prompt ``item_id`` from the conversation, if it is still there."""
@@ -1911,6 +1937,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
         self._greeting_item_id = None
         self._greeting_create_event_id = None
+        self._greeting_awaits_tool_followup = False
         if not self.connection:
             return
         try:
@@ -1996,6 +2023,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self.connection = conn
             self._greeting_item_id = None  # an old session's item doesn't exist here
             self._greeting_create_event_id = None
+            self._greeting_awaits_tool_followup = False
             self._pending_create_event_id = None
             await self._forget_held_requests()  # before this session's greeting is queued
             self._in_flight_tool_calls.clear()

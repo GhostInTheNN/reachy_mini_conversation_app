@@ -1322,6 +1322,88 @@ async def test_greeting_prompt_is_deleted_once_its_own_reply_is_done() -> None:
     handler.connection.conversation.item.delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echoes_metadata", [True, False])
+async def test_greeting_prompt_stays_until_its_tool_calls_follow_up_is_done(echoes_metadata: bool) -> None:
+    """A greeting that only calls a tool keeps its prompt as the user message its follow-up answers."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler.connection.conversation.item.delete = AsyncMock()
+    delete = handler.connection.conversation.item.delete
+
+    await handler._send_startup_greeting_prompt()
+    item_id = handler.connection.conversation.item.create.await_args.kwargs["item"]["id"]
+    handler._pending_responses.get_nowait()
+    handler._greeting_create_event_id = handler._pending_create_event_id = "rc_greet"
+
+    # The greeting's reply is only a tool call.
+    handler._in_flight_tool_calls = {"call_emotion"}
+    greeting_metadata = {"greeting_item_id": item_id} if echoes_metadata else None
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(id="r-greet", metadata=greeting_metadata))
+    delete.assert_not_awaited()
+
+    await handler._handle_tool_result(_tool_done("call_emotion", tool_name="play_emotion"))
+    followup = handler._pending_responses.get_nowait()
+    assert hf_mod._is_tool_followup(followup)
+    delete.assert_not_awaited()
+
+    handler._pending_create_event_id = "rc_followup"
+    followup_metadata = followup["response"]["metadata"] if echoes_metadata else None
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(id="r-followup", metadata=followup_metadata))
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(id="r-later", metadata=None))
+
+    delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
+    assert handler._greeting_item_id is None and not handler._greeting_awaits_tool_followup
+
+
+@pytest.mark.asyncio
+async def test_greeting_prompt_stays_through_a_chain_of_tool_calls() -> None:
+    """A follow-up that calls another tool is not the end of the greeting's turn either."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler.connection.conversation.item.delete = AsyncMock()
+    delete = handler.connection.conversation.item.delete
+
+    await handler._send_startup_greeting_prompt()
+    item_id = handler.connection.conversation.item.create.await_args.kwargs["item"]["id"]
+    handler._pending_responses.get_nowait()
+
+    handler._in_flight_tool_calls = {"call_1"}
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(metadata={"greeting_item_id": item_id}))
+    await handler._handle_tool_result(_tool_done("call_1"))
+    handler._pending_responses.get_nowait()
+
+    handler._in_flight_tool_calls = {"call_2"}  # the follow-up calls a tool in turn
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(metadata=None))
+    delete.assert_not_awaited()
+
+    await handler._handle_tool_result(_tool_done("call_2"))
+    handler._pending_responses.get_nowait()
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(metadata=None))
+
+    delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
+
+
+@pytest.mark.asyncio
+async def test_greeting_prompt_is_deleted_when_its_tools_get_no_follow_up() -> None:
+    """A tool batch that asks for no follow-up leaves nothing to answer the greeting's prompt for."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler.connection.conversation.item.delete = AsyncMock()
+
+    await handler._send_startup_greeting_prompt()
+    item_id = handler.connection.conversation.item.create.await_args.kwargs["item"]["id"]
+    handler._pending_responses.get_nowait()
+
+    handler._in_flight_tool_calls = {"call_1"}
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(metadata={"greeting_item_id": item_id}))
+    handler._tool_batch_silent = True
+    await handler._handle_tool_result(_tool_done("call_1"))
+
+    assert handler._pending_responses.empty()
+    handler.connection.conversation.item.delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
+
+
 def _tool_done(call_id: str, tool_name: str = "dance", result: Any = None) -> ToolNotification:
     return ToolNotification(
         id=call_id,
