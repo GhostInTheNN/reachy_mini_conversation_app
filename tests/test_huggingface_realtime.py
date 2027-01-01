@@ -1357,6 +1357,67 @@ async def test_greeting_prompt_stays_until_its_tool_calls_follow_up_is_done(echo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("echoes_metadata", [True, False])
+@pytest.mark.parametrize("lists_output", [True, False])
+async def test_greeting_prompt_stays_when_its_tool_returns_before_the_reply_is_done(
+    echoes_metadata: bool, lists_output: bool
+) -> None:
+    """A fast tool that queues its follow-up before the greeting's response.done still keeps the prompt."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler.connection.conversation.item.delete = AsyncMock()
+    delete = handler.connection.conversation.item.delete
+
+    await handler._send_startup_greeting_prompt()
+    item_id = handler.connection.conversation.item.create.await_args.kwargs["item"]["id"]
+    handler._pending_responses.get_nowait()
+    handler._greeting_create_event_id = handler._pending_create_event_id = "rc_greet"
+
+    # The greeting's reply calls play_emotion, which returns and queues the follow-up at once.
+    handler._active_response_id = "r-greet"
+    handler._in_flight_tool_calls = {"call_emotion"}
+    if not lists_output:
+        handler._note_tool_call_response("r-greet")
+    await handler._handle_tool_result(_tool_done("call_emotion", tool_name="play_emotion"))
+    followup = handler._pending_responses.get_nowait()
+    assert hf_mod._is_tool_followup(followup)
+    assert not handler._tool_turn_unanswered()
+
+    greeting_reply = SimpleNamespace(
+        id="r-greet",
+        metadata={"greeting_item_id": item_id} if echoes_metadata else None,
+        output=[SimpleNamespace(type="function_call")] if lists_output else None,
+    )
+    await handler._delete_answered_greeting_prompt(greeting_reply)
+    delete.assert_not_awaited()
+
+    handler._pending_create_event_id = "rc_followup"
+    followup_metadata = followup["response"]["metadata"] if echoes_metadata else None
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(id="r-followup", metadata=followup_metadata))
+
+    delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
+
+
+@pytest.mark.asyncio
+async def test_a_greeting_reply_without_tool_calls_still_deletes_its_prompt_at_once() -> None:
+    """Calls noted for an earlier response do not hold the prompt of a greeting that only speaks."""
+    handler = _plain_handler()
+    handler.connection = _FakeConnection()
+    handler.connection.conversation.item.delete = AsyncMock()
+
+    await handler._send_startup_greeting_prompt()
+    item_id = handler.connection.conversation.item.create.await_args.kwargs["item"]["id"]
+    handler._pending_responses.get_nowait()
+    handler._note_tool_call_response("r-earlier")
+    await handler._delete_answered_greeting_prompt(SimpleNamespace(id="r-earlier", metadata=None))
+
+    reply = SimpleNamespace(id="r-greet", metadata={"greeting_item_id": item_id}, output=[{"type": "message"}])
+    await handler._delete_answered_greeting_prompt(reply)
+
+    handler.connection.conversation.item.delete.assert_awaited_once_with(item_id=item_id, event_id="del_" + item_id)
+
+
+@pytest.mark.asyncio
 async def test_greeting_prompt_stays_through_a_chain_of_tool_calls() -> None:
     """A follow-up that calls another tool is not the end of the greeting's turn either."""
     handler = _plain_handler()

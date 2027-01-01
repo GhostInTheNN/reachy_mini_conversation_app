@@ -440,6 +440,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._timed_response_id: str | None = None
         self._response_created_mono: float | None = None
         self._tool_call_response_id: str | None = None
+        # Responses still under way that called a tool, for servers whose response.done lists no output.
+        self._responses_calling_tools: set[str] = set()
         # When each recent user item's speech started (time.monotonic()), by item id.
         self._speech_started_at: dict[str, float] = {}
 
@@ -1902,12 +1904,33 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Whether the turn's tool calls still await their outputs or the batch's follow-up."""
         return bool(self._in_flight_tool_calls or self._tool_batch_call_ids or self._tool_batch_needs_response)
 
+    def _note_tool_call_response(self, response_id: Any) -> None:
+        """Remember that the response ``response_id`` (else the active one) called a tool."""
+        response_id = response_id if isinstance(response_id, str) else self._active_response_id
+        if response_id is not None:
+            self._responses_calling_tools.add(response_id)
+
+    def _response_called_tools(self, response: Any) -> bool:
+        """Whether a finished response called a tool: from its output, else from the calls seen while it ran."""
+        noted = self._responses_calling_tools
+        self._responses_calling_tools = set()  # no response before this finished one is still under way
+        if getattr(response, "id", None) in noted:
+            return True
+        for item in getattr(response, "output", None) or ():
+            item_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+            if item_type == "function_call":
+                return True
+        return False
+
     async def _delete_answered_greeting_prompt(self, response: Any) -> None:
         """Remove the startup greeting prompt from the conversation once its turn is answered.
 
         A greeting reply that calls tools is not the end of its turn: the tool batch's follow-up
-        needs the prompt as its user message, so the prompt goes once the turn has no tools left.
+        needs the prompt as its user message. Whether the reply called one is read from the reply
+        itself, as the tool may already have returned and queued that follow-up; the prompt then
+        goes with a later reply that finds no tools left, or when the batch ends with no follow-up.
         """
+        called_tools = self._response_called_tools(response)
         if self._greeting_awaits_tool_followup:
             if not self._tool_turn_unanswered():
                 await self._delete_greeting_prompt(self._greeting_item_id)
@@ -1925,7 +1948,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             item_id = self._greeting_item_id
         else:
             return
-        if item_id is not None and item_id == self._greeting_item_id and self._tool_turn_unanswered():
+        if (
+            item_id is not None
+            and item_id == self._greeting_item_id
+            and (called_tools or self._tool_turn_unanswered())
+        ):
             logger.debug("The greeting's reply called tools; keeping its prompt for their follow-up")
             self._greeting_awaits_tool_followup = True
             return
@@ -2024,6 +2051,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._greeting_item_id = None  # an old session's item doesn't exist here
             self._greeting_create_event_id = None
             self._greeting_awaits_tool_followup = False
+            self._responses_calling_tools.clear()
             self._pending_create_event_id = None
             await self._forget_held_requests()  # before this session's greeting is queued
             self._in_flight_tool_calls.clear()
@@ -2315,6 +2343,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             continue
 
                         self._in_flight_tool_calls.add(call_id)
+                        self._note_tool_call_response(getattr(event, "response_id", None))
                         background_tool = await self.tool_manager.start_tool(
                             call_id=call_id,
                             tool_call_routine=ToolCallRoutine(
