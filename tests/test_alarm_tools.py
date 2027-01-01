@@ -232,6 +232,34 @@ async def test_a_time_that_just_passed_is_set_for_tomorrow_once_confirmed(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("tool", "extra"), [(SetAlarm, {}), (SetReminder, {"text": "x"})])
 @pytest.mark.parametrize(
+    ("now", "time_text", "passed", "hours"),
+    [
+        ("2026-12-29 00:05", "23:59", "23:59", 24),  # a minute before midnight, six minutes ago
+        ("2026-12-29 00:30", "23:50", "23:50", 23),
+        ("2026-12-29 01:30", "11:45 pm", "23:45", 22),  # just under two hours ago
+    ],
+)
+async def test_a_time_that_just_passed_last_night_is_checked_not_set(
+    tmp_path: Path, tool: Any, extra: dict[str, Any], now: str, time_text: str, passed: str, hours: int
+) -> None:
+    """Passed just before midnight, with no day: not quietly set for tonight, a day away; confirmed with 'today'."""
+    deps, alarms = _deps(tmp_path, now)
+    result = await tool()(deps, time=time_text, **extra)
+    clock_now = now[-5:]
+    assert result["status"] == "needs confirmation" and result["now"] == clock_now
+    assert result["reason"].startswith(f"{passed} already passed last night (it is now {clock_now}")
+    assert f"tonight at {passed}, about {hours} hours from now" in result["reason"]
+    assert "day 'today'" in result["reason"] and "day 'tomorrow' would be the night after" in result["reason"]
+    assert "error" not in result and alarms.entries() == []
+
+    result = await tool()(deps, time=time_text, day="today", **extra)
+    assert result["status"].endswith(" set") and result["when"] == f"today at {passed}"
+    assert [entry.due for entry in alarms.entries()] == [_local(f"2026-12-29 {passed}")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "extra"), [(SetAlarm, {}), (SetReminder, {"text": "x"})])
+@pytest.mark.parametrize(
     ("now", "kwargs", "when"),
     [
         ("2026-12-29 13:30", {"time": "11:30"}, "tomorrow at 11:30"),  # two hours ago or more: tomorrow, as asked
@@ -240,7 +268,9 @@ async def test_a_time_that_just_passed_is_set_for_tomorrow_once_confirmed(
         ("2026-12-29 13:30", {"time": "13:16", "day": "tomorrow"}, "tomorrow at 13:16"),  # the day said
         ("2026-12-29 13:30", {"time": "13:16", "day": "wednesday"}, "tomorrow at 13:16"),
         ("2026-12-29 13:30", {"time": "2026-12-30T13:16"}, "tomorrow at 13:16"),  # a date and time
-        ("2026-12-29 00:30", {"time": "23:50"}, "today at 23:50"),  # late tonight, not last night
+        ("2026-12-29 02:30", {"time": "23:50"}, "today at 23:50"),  # last night, over two hours ago: tonight
+        ("2026-12-29 00:05", {"time": "23:59", "day": "today"}, "today at 23:59"),  # tonight, confirmed
+        ("2026-12-29 00:05", {"time": "23:59", "day": "tomorrow"}, "tomorrow at 23:59"),  # the night after
     ],
 )
 async def test_a_time_not_just_passed_is_set_as_before(

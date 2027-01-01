@@ -359,23 +359,35 @@ def local_clock(at: datetime, zone: tzinfo) -> str:
 def passed_just_now(time_text: str, day: str | None, at: datetime, now: datetime, zone: tzinfo) -> str | None:
     """Return why a time of day should be checked with the user before it is set, or None if it need not be.
 
-    A time of day given without a day falls tomorrow once it has passed today. When it passed only a little while
-    ago (under ``RECENTLY_PASSED``), it was more likely worked out from a stale idea of the time now, for "in a
-    minute", than meant for tomorrow. ``at`` is the instant ``resolve_time`` made of it.
+    A time of day given without a day falls when it next comes round. When it last came round only a little while
+    ago (under ``RECENTLY_PASSED``), yesterday evening included, it was more likely worked out from a stale idea of
+    the time now, for "in a minute", than meant for a day later. ``at`` is the instant ``resolve_time`` made of it.
+
+    Confirmed, the model calls again with the day that names ``at``: "tomorrow" for a time that passed earlier
+    today, "today" for one that passed just before midnight (at 00:05, "23:59" is tonight; "tomorrow" keeps its
+    plain meaning, the night after).
     """
     if (day and day.strip()) or re.match(r"^\d{4}-\d{2}-\d{2}", time_text.strip()):
         return None
-    today = now.astimezone(zone).date()
-    if at.astimezone(zone).date() == today:
-        return None
     clock = parse_clock(time_text.strip())
+    today = now.astimezone(zone).date()
     earlier = wall_time(today, clock, zone)
+    if earlier > now:
+        earlier = wall_time(today - timedelta(days=1), clock, zone)
     if not timedelta(0) <= now - earlier < RECENTLY_PASSED:
         return None
-    wanted = f"{clock[0]:02d}:{clock[1]:02d}"
+    wanted, clock_now = f"{clock[0]:02d}:{clock[1]:02d}", local_clock(now, zone)
+    if earlier.astimezone(zone).date() == today:
+        return (
+            f"{wanted} already passed today (it is now {clock_now}), so it would be tomorrow at {wanted}. "
+            "Nothing is set. Ask the user whether they meant tomorrow; if so, call again with day 'tomorrow'. "
+            "For a time from now, like 'in 5 minutes', give in_minutes or in_hours instead of a time."
+        )
+    hours = round((at - now).total_seconds() / 3600)
     return (
-        f"{wanted} already passed today (it is now {local_clock(now, zone)}), so it would be tomorrow at {wanted}. "
-        "Nothing is set. Ask the user whether they meant tomorrow; if so, call again with day 'tomorrow'. "
+        f"{wanted} already passed last night (it is now {clock_now}, just after midnight), so it would be tonight "
+        f"at {wanted}, about {hours} hours from now. Nothing is set. Ask the user whether they meant tonight; if "
+        f"so, call again with day 'today' (day 'tomorrow' would be the night after, about {hours + 24} hours away). "
         "For a time from now, like 'in 5 minutes', give in_minutes or in_hours instead of a time."
     )
 
