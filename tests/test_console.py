@@ -2,6 +2,7 @@
 
 import time
 import asyncio
+import logging
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -1290,6 +1291,26 @@ async def test_an_unmute_while_the_nap_sound_holds_the_mic_does_not_open_the_gat
     _rpc_call(app, "conversation.mic", {"muted": True})  # "no speech after wakeword"
     _rpc_call(app, "conversation.mic", {"muted": False})  # the real wakeword
     assert not stream.nap_gate
+
+
+@pytest.mark.asyncio
+async def test_an_unmute_during_a_chime_while_awake_still_opens_the_mic(caplog: pytest.LogCaptureFixture) -> None:
+    """An alarm ringing: its chime holds the mic, but awake there is no gate; speech after the chime goes through."""
+    stream, app, nap = _gated_stream()
+    nap.wake()  # got up for the alarm
+    _rpc_call(app, "conversation.mic", {"muted": True})
+    nap.mic_held = True  # the chime plays
+    with caplog.at_level(logging.INFO, logger="reachy_mini_conversation_app.console"):
+        _rpc_call(app, "conversation.mic", {"muted": False})  # the wakeword, to say stop
+    assert "the mic opens once the sound ends" in caplog.text and "nap gate stays shut" not in caplog.text
+    await _speak(stream, 1)  # dropped: the chime would be heard as the user
+    nap.mic_held = False
+
+    stop = await _speak(stream, 2)
+
+    assert not stream.nap_gate and stream._mic_muted is False
+    sent = [call.args[0][1].tolist() for call in stream.handler.receive.await_args_list]
+    assert sent == [stop.tolist()]
 
 
 @pytest.mark.asyncio

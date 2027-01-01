@@ -1397,12 +1397,16 @@ class LocalStream:
             queue.put_nowait(output)
 
     def _note_unmute(self) -> None:
-        """Count an /rpc unmute towards opening the nap gate, unless the sleep or wake sound holds the mic."""
+        """Count an /rpc unmute towards opening the nap gate, unless the robot's own sound holds the mic."""
         nap = self._tool_deps.nap if self._tool_deps is not None else None
         if nap is not None and nap.mic_held:
-            # The robot's own sound may have set off the wakeword: this unmute does not open the nap gate,
-            # even if the mic is still open once the sound ends.
-            logger.info("Unmute during the nap's sleep or wake sound: the nap gate stays shut")
+            # The robot's own sound (the sleep or wake move's, or a chime or sound effect) may have set off the
+            # wakeword: this unmute does not open the nap gate, even if the mic is still open once the sound ends.
+            # The unmute itself stands: awake, there is no gate, and speech after the sound goes through.
+            if self.nap_gate:
+                logger.info("Unmute while the robot's own sound plays: the nap gate stays shut")
+            else:
+                logger.info("Unmute while the robot's own sound plays: the mic opens once the sound ends")
             return
         was_shut = self.nap_gate
         self._fresh_unmute_at = time.monotonic()
@@ -1430,8 +1434,8 @@ class LocalStream:
         """Send one microphone frame to the handler, or keep or drop it while muted or gated."""
         nap = self._tool_deps.nap if self._tool_deps is not None else None
         if nap is not None and nap.mic_held:
-            # The sleep or wake move's sound plays: the mic would hear it as the user. Dropped, not kept
-            # for a pre-roll, and the user's own mute is left as it is.
+            # The robot's own sound plays (a nap move's, a chime or an effect): the mic would hear it as the user.
+            # Dropped, not kept for a pre-roll, and the user's own mute is left as it is.
             self._close_mic_to_handler()
             return
         if self._mic_muted or self.nap_gate:
